@@ -1,0 +1,563 @@
+/// What happened in the whole vault: recent changes, deleted notes, and this day in earlier years.
+/// Everything is read from git. Restoring a note is up to the app.
+namespace vein.activity
+
+/// How many recent changes the screen lists.
+const MAX_RECENT: u64 = 500
+/// How many commits the search for deleted notes goes back.
+const MAX_WALK: u64 = 20_000
+/// How many commits are checked for the right day, and how many commits of that day are read.
+const MAX_DATES: u64 = 100_000
+const MAX_THIS_DAY: u64 = 1_000
+/// How many files that git does not know yet are compared with the missing notes.
+const MAX_NEW_FILES: u64 = 500
+const DAY: i64 = 86400
+
+@derive(Copy, Eq, Show)
+pub enum What {
+    Created
+    Updated
+    Renamed
+    Deleted
+    /// Gone from the disk, but its deletion is not in any commit yet.
+    Missing
+}
+
+/// One commit's change to one note.
+@derive(Eq, Show)
+pub struct Change {
+    pub what: What
+    /// The note's path relative to the vault, and the one before a rename (otherwise the same).
+    pub path: str
+    pub old_path: str
+    /// The full commit id. For `Missing`, the newest commit.
+    pub id: str
+    /// When it was committed, in seconds since 1970 (UTC).
+    pub time: i64
+    /// The commit to read the note's text from. A deleted note's text is in an older commit.
+    pub text_id: str
+}
+
+/// What the app can do with the selected note.
+@derive(Eq, Show)
+pub enum Choice {
+    /// It is in the vault.
+    Open { path: str }
+    /// It is not. `Tracker.text_at(id, path)` reads its text.
+    Restore { path: str, id: str }
+}
+
+// --- Reading git -------------------------------------------------------------------------------
+
+priv fn git_read(
+    t: vein.history.Tracker, words: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    vein.history.git_ok(t.root, words, vein.history.READ_LIMIT_NS)?
+}
+
+priv fn has_commits(t: vein.history.Tracker) -> bool needs { std.sys.Fs } fails { vein.history.GitFailed } {
+    try { git.refs.resolve_head(git.discover(t.root)?)?.is_some() } catch {
+        _ => fail vein.history.GitFailed { reason: "the git repository cannot be read" },
+    }
+}
+
+/// A commit's time as git prints it. Limited, so that no odd date can overflow later.
+priv fn parse_time(digits: str) -> i64 {
+    std.num.clamp(std.num.parse_i64(digits) ?? 0, 0, 2_000_000 * DAY)
+}
+
+/// Matches the `.md` files in the vault. A `\` keeps git from reading special characters in the
+/// folder's own name as a pattern.
+priv fn notes_pattern(t: vein.history.Tracker) -> str {
+    if t.prefix.is_empty() { return ":(top,glob)**/*.md" }
+    let folder = t.prefix.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[")
+    ":(top,glob)$folder/**/*.md"
+}
+
+/// A path in the repository relative to the vault, or `.None` when it is not a note Vein shows.
+priv fn note_path(t: vein.history.Tracker, file: str) -> Option<str> {
+    let path = file.clone()
+    if !t.prefix.is_empty() {
+        path = try { file.strip_prefix("${t.prefix}/")? } catch { std.NotFound { .. } => return .None }
+    }
+    if !path.ends_with(".md") { return .None }
+    for part in path.split("/") {
+        if part.starts_with(".") { return .None }
+    }
+    .Some(path)
+}
+
+/// The changes to notes in the commits that `options` select, newest first.
+priv fn read_log(
+    t: vein.history.Tracker, options: Vec<str>,
+) -> Vec<Change> needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    // The options that repeat git's defaults overrule the user's settings. `-c` compares a merge
+    // with all its parents, and `--full-history` keeps notes that only a merged branch had.
+    let words: Vec<str> = [
+        "log", "-z", "--format=commit %H %ct %P", "--name-status", "--full-history", "--root", "-M", "-l1000", "-c",
+        "--no-follow", "--no-show-signature", "--no-color",
+    ]
+    for option in options { words.push(option.clone()) }
+    words.push("--")
+    words.push(notes_pattern(t))
+    parse_log(t, git_read(t, words)?)
+}
+
+/// Reads "commit ID TIME PARENTS", then for each file a status and its path, or two paths for a
+/// rename. Each ends with a zero byte, which cannot be in a path.
+priv fn parse_log(t: vein.history.Tracker, log: str) -> Vec<Change> {
+    let found: Vec<Change> = []
+    let id = ""
+    let time: i64 = 0
+    let parent = ""
+    let tokens = log.split("\0")
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i].trim()
+        i += 1
+        if token.is_empty() { continue }
+        if token.starts_with("commit ") {
+            let head = token.split(" ")
+            id = head[1].clone()
+            time = parse_time(head[2])
+            parent = if head.len() > 3 { head[3].clone() } else { id.clone() }
+            continue
+        }
+        // "R100" or "C75" has two paths. A merge has a letter for each parent, and one path.
+        let moved = token.len() > 1 && token.byte(1) >= '0' && token.byte(1) <= '9'
+        let last = if moved { i + 1 } else { i }
+        if last >= tokens.len() { break }
+        let old = note_path(t, tokens[i])
+        let new = note_path(t, tokens[last])
+        i = last + 1
+        let what: What = match token.byte(0) {
+            'A' | 'C' => .Created,
+            'D' => .Deleted,
+            'R' => if moved { .Renamed } else { .Updated },
+            _ => .Updated,
+        }
+        // A note renamed to or from a hidden name appears or disappears.
+        if what is .Renamed && old is .None { what = .Created }
+        if what is .Renamed && new is .None { what = .Deleted }
+        let shown = if what is .Deleted { old.clone() } else { new }
+        let .Some(path) = shown else { continue }
+        found.push(Change {
+            what: what,
+            path: path.clone(),
+            old_path: if what is .Renamed { old ?? path.clone() } else { path.clone() },
+            id: id.clone(),
+            time: time,
+            text_id: if what is .Deleted { parent.clone() } else { id.clone() },
+        })
+    }
+    found
+}
+
+// --- Recent changes ----------------------------------------------------------------------------
+
+/// The newest changes to all notes, at most `limit`.
+pub fn recent(
+    t: vein.history.Tracker, limit: u64,
+) -> Vec<Change> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vein.history.GitFailed } {
+    if !has_commits(t)? { return [] }
+    let changes = read_log(t, ["--max-count=$limit"])?
+    changes.truncate(limit)
+    changes
+}
+
+// --- Deleted notes -----------------------------------------------------------------------------
+
+/// The notes that git has but the vault does not, newest deletion first, each path once.
+/// `on_disk` is the vault's list of notes, which must be up to date. Notes whose deletion is not
+/// committed yet come first, as `Missing`.
+pub fn deleted(
+    t: vein.history.Tracker, on_disk: Vec<str>,
+) -> Vec<Change> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vein.history.GitFailed } {
+    if !has_commits(t)? { return [] }
+    // Paths that need no more looking at.
+    let settled: Set<str> = Set.new()
+    for path in on_disk { let _ = settled.insert(path.clone()) }
+    let recorded = recorded_notes(t)?
+    let missing = missing_notes(t, on_disk, recorded)?
+    for note in recorded { let _ = settled.insert(note.path.clone()) }
+
+    // From new to old, so the first commit seen with a note's text has the latest one.
+    let gone: Vec<Change> = []
+    let texts: Map<str, str> = Map.new()
+    for change in read_log(t, ["--max-count=$MAX_WALK"])? {
+        // Under its old name, a renamed note is not deleted.
+        if change.what is .Renamed { let _ = settled.insert(change.old_path.clone()) }
+        if settled.contains(change.path) { continue }
+        if !texts.contains(change.path) { texts.insert(change.path.clone(), change.text_id.clone()) }
+        if change.what is .Deleted {
+            let _ = settled.insert(change.path.clone())
+            gone.push(Change { text_id: texts.lookup(change.path) ?? change.text_id.clone(), ..change.clone() })
+        }
+    }
+    gone.sort_by { (a: Change, b: Change) -> Ordering => b.time.cmp(a.time) }
+    missing.append_move(move gone)
+    missing
+}
+
+/// A note in the newest commit, and the id of its content.
+priv struct Recorded { path: str, blob: str }
+
+priv fn recorded_notes(
+    t: vein.history.Tracker,
+) -> Vec<Recorded> needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    let words: Vec<str> = ["ls-tree", "-r", "-z", "HEAD"]
+    if !t.prefix.is_empty() {
+        words.push("--")
+        words.push(":(top,literal)${t.prefix}")
+    }
+    let notes: Vec<Recorded> = []
+    for entry in git_read(t, words)?.split("\0") {
+        // "100644 blob ID<tab>PATH"
+        let parts = std.text.split_once(entry, "\t") ?? continue
+        let .Some(path) = note_path(t, parts.after) else { continue }
+        notes.push(Recorded { path: path, blob: parts.before.split(" ")[2].clone() })
+    }
+    notes
+}
+
+/// The recorded notes that are not on disk. One that was moved outside Vein, so that a new file has
+/// the same text, is not missing.
+priv fn missing_notes(
+    t: vein.history.Tracker, on_disk: Vec<str>, recorded: Vec<Recorded>,
+) -> Vec<Change> needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    let present: Set<str> = Set.new()
+    for path in on_disk { let _ = present.insert(path.clone()) }
+    let gone = [note.clone() for note in recorded if !present.contains(note.path)]
+    if gone.is_empty() { return [] }
+
+    for note in recorded { let _ = present.remove(note.path) }
+    let hash: Vec<str> = ["hash-object", "--no-filters", "--"]
+    for path in on_disk {
+        if present.contains(path) && hash.len() < MAX_NEW_FILES { hash.push(t.in_repo(path)) }
+    }
+    // A file that vanished just now makes this fail. Then the notes count as missing.
+    let new_blobs = if hash.len() > 3 { git_read(t, hash) ?? "" } else { "" }
+
+    let head = git_read(t, ["log", "-1", "--no-show-signature", "--no-color", "--format=%H %ct"])?.trim().split(" ")
+    let missing: Vec<Change> = []
+    for note in gone {
+        if new_blobs.contains(note.blob) { continue }
+        missing.push(Change {
+            what: .Missing,
+            path: note.path.clone(),
+            old_path: note.path.clone(),
+            id: head[0].clone(),
+            time: parse_time(head[1]),
+            text_id: head[0].clone(),
+        })
+    }
+    missing
+}
+
+// --- On this day -------------------------------------------------------------------------------
+
+/// The date at a time, `offset` seconds east of UTC.
+priv fn local_date(time: i64, offset: i64) -> std.time.Date {
+    std.time.civil_from_days((time + offset).div_floor(DAY))
+}
+
+/// Changes from today's month and day in earlier years, newest first: the last one of each note in
+/// each year. `offset` is the local time zone in seconds east of UTC.
+pub fn on_this_day(
+    t: vein.history.Tracker, now: i64, offset: i64,
+) -> Vec<Change> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vein.history.GitFailed } {
+    if !has_commits(t)? { return [] }
+    let today = local_date(now, offset)
+    // Last year's day ended 364 days before today began, or earlier.
+    let midnight = (now + offset).div_floor(DAY) * DAY - offset
+    let until = midnight - 364 * DAY
+    let dates = git_read(t, ["rev-list", "--timestamp", "--max-count=$MAX_DATES", "--min-age=$until", "HEAD"])?
+    let options: Vec<str> = ["--no-walk=unsorted"]
+    for line in dates.lines() {
+        // "TIME ID"
+        let space = line.find(" ") ?? continue
+        let date = local_date(parse_time(line[0..space]), offset)
+        if date.month != today.month || date.day != today.day { continue }
+        options.push(line[space + 1..].clone())
+        if options.len() > MAX_THIS_DAY { break }
+    }
+    if options.len() == 1 { return [] }
+
+    let seen: Set<str> = Set.new()
+    let found: Vec<Change> = []
+    for change in read_log(t, options)? {
+        let year = local_date(change.time, offset).year
+        // Earlier that day, a renamed note had its old name.
+        if change.what is .Renamed { let _ = seen.insert("$year ${change.old_path}") }
+        if seen.insert("$year ${change.path}") { found.push(change.clone()) }
+    }
+    found
+}
+
+// --- The screen --------------------------------------------------------------------------------
+
+/// The three views, by their place in `Activity.lists`.
+const RECENT: u64 = 0
+const DELETED: u64 = 1
+const THIS_DAY: u64 = 2
+const TITLES: [str; 3] = ["Recent", "Deleted", "On this day"]
+
+/// One view's changes. They are read when the view is first shown.
+priv struct List { changes: Vec<Change>, loaded: bool, problem: str, selected: u64, top: u64 }
+
+pub struct Activity {
+    priv view: u64
+    priv lists: Vec<List>
+    /// The notes in the vault when the screen was opened.
+    priv on_disk: Vec<str>
+    /// What the selected change did, or the whole text of a deleted note.
+    priv lines: Vec<vein.history.DiffLine>
+    /// Why there is no preview, or "".
+    priv problem: str
+    priv scroll: u64
+    priv height: u64
+    /// Seconds since 1970 when the screen was opened, and the local time zone in seconds.
+    priv now: i64
+    priv offset: i64
+}
+
+pub fn Activity.empty() -> Activity {
+    let lists: Vec<List> = []
+    for _title in TITLES { lists.push(List { changes: [], loaded: false, problem: "", selected: 0, top: 0 }) }
+    Activity {
+        view: RECENT, lists: lists, on_disk: [], lines: [], problem: "", scroll: 0, height: 1, now: 0, offset: 0,
+    }
+}
+
+/// Reads the recent changes and shows the newest. `on_disk` is the vault's list of notes, which must
+/// be up to date. `offset` is the local time zone in seconds east of UTC.
+pub fn Activity.open(
+    t: vein.history.Tracker, on_disk: Vec<str>, now: i64, offset: i64,
+) -> Activity needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let a = Activity.empty()
+    a.on_disk = on_disk.clone()
+    a.now = now
+    a.offset = offset
+    a.switch_to(t, RECENT)
+    a
+}
+
+priv fn Activity.switch_to(
+    mut a: Activity, t: vein.history.Tracker, view: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    a.view = view
+    if !a.lists[view].loaded {
+        a.lists[view].problem = ""
+        try {
+            a.lists[view].changes = match view {
+                RECENT => recent(t, MAX_RECENT)?,
+                DELETED => deleted(t, a.on_disk)?,
+                _ => on_this_day(t, a.now, a.offset)?,
+            }
+            a.lists[view].loaded = true
+        } catch {
+            vein.history.GitFailed { reason } => a.lists[view].problem = reason
+        }
+    }
+    a.show(t)
+}
+
+/// The selected change.
+priv fn Activity.current(a: Activity) -> Option<Change> {
+    let list = a.lists[a.view]
+    if list.changes.is_empty() { .None } else { .Some(list.changes[list.selected].clone()) }
+}
+
+/// Reads the preview of the selected change.
+priv fn Activity.show(mut a: Activity, t: vein.history.Tracker) needs { std.sys.Fs } {
+    a.scroll = 0
+    a.lines = []
+    a.problem = ""
+    let .Some(change) = a.current() else { return }
+    try {
+        if a.view == DELETED {
+            for text in t.text_at(change.text_id, change.path)?.lines() {
+                a.lines.push(vein.history.DiffLine { kind: .Same, text: text.clone() })
+            }
+        } else {
+            a.lines = vein.timeline.near_changes(t.changes_from(change.id, change.path, change.old_path)?)
+        }
+    } catch {
+        vein.history.GitFailed { reason } => a.problem = reason
+    }
+}
+
+/// The selected note, or `.None` when nothing is listed.
+pub fn Activity.choice(a: Activity) -> Option<Choice> {
+    let .Some(change) = a.current() else { return .None }
+    if a.on_disk.contains(change.path) { return .Some(.Open(change.path)) }
+    .Some(.Restore { path: change.path, id: change.text_id })
+}
+
+/// Handles a key that switches the view, moves the selection or scrolls the preview. The app handles
+/// leaving, opening and restoring.
+pub fn Activity.key(
+    mut a: Activity, t: vein.history.Tracker, code: u32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if code == terminal.KEY_TAB {
+        a.switch_to(t, (a.view + 1) % TITLES.len())
+        return
+    }
+    if code >= '1' && code <= '3' {
+        a.switch_to(t, (code - '1').to_u64())
+        return
+    }
+    let page = std.num.max(a.height, 2) - 1
+    if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        a.scroll += page
+        return
+    }
+    if code == terminal.KEY_PAGE_UP {
+        a.scroll = if a.scroll > page { a.scroll - page } else { 0 }
+        return
+    }
+    let last = std.num.max(a.lists[a.view].changes.len(), 1) - 1
+    let before = a.lists[a.view].selected
+    let selected = before
+    if code == terminal.KEY_UP {
+        if selected > 0 { selected -= 1 }
+    } else if code == terminal.KEY_DOWN {
+        selected = std.num.min(selected + 1, last)
+    } else if code == terminal.KEY_HOME {
+        selected = 0
+    } else if code == terminal.KEY_END {
+        selected = last
+    }
+    if selected == before { return }
+    a.lists[a.view].selected = selected
+    a.show(t)
+}
+
+// --- Drawing -----------------------------------------------------------------------------------
+
+priv fn verb(what: What) -> str {
+    match what {
+        .Created => "created",
+        .Updated => "updated",
+        .Renamed => "renamed",
+        .Deleted | .Missing => "deleted",
+    }
+}
+
+/// When a change happened, as short as the view allows.
+priv fn Activity.when(a: Activity, change: Change) -> str {
+    if change.what is .Missing { return "unrecorded" }
+    if a.view == THIS_DAY { return "${local_date(change.time, a.offset).year}" }
+    // Shifted, so that dates are local ones.
+    vein.timeline.age(change.time + a.offset, a.now + a.offset)
+}
+
+/// The note's name first, because the end of a long row is cut off.
+priv fn name_and_folder(path: str) -> str {
+    let slash = path.rfind("/") ?? return path.clone()
+    "${path[slash + 1..]} (${path[0..slash]})"
+}
+
+/// Adds text padded to `width` columns.
+priv fn push_column(mut row: str, text: str, width: u64) {
+    std.text.push_pad_end(mut row, text, width, std.text.Char(' '))
+}
+
+/// What to say when a view has nothing to list.
+priv fn advice(view: u64) -> str {
+    match view {
+        RECENT => "No changes yet. Save a note to record one.",
+        DELETED => "No deleted notes. When you delete one, its last text can be read here.",
+        _ => "Nothing from this day in earlier years.",
+    }
+}
+
+pub fn Activity.draw<Msg>(mut a: Activity, mut v: tui.View<Msg>, cols: u16, rows: u16) {
+    let list_cols = std.num.min(60, cols / 2)
+    let text_cols = if cols > list_cols + 4 { (cols - list_cols - 4).to_u64() } else { 1 }
+    // The titles take one row.
+    let body = std.num.max(rows, 2) - 1
+    let accent = v.theme.accent.foreground
+    v.col(width: .Fill, height: .fixed(rows), clip: true) { mut v =>
+        v.rich { mut v =>
+            for i in 0..TITLES.len() {
+                v.span(" ${i + 1} ", foreground: accent)
+                v.span(TITLES[i], reverse: i == a.view, bold: i == a.view)
+                v.span(" ")
+            }
+        }
+        v.row(width: .Fill, height: .fixed(body)) { mut v =>
+            v.col(width: .fixed(list_cols), height: .Fill, clip: true) { mut v => a.draw_list(mut v, body.to_u64()) }
+            v.divider(axis: .Vertical, foreground: v.theme.border)
+            v.col(width: .Fill, height: .Fill, clip: true, padding: tui.Insets { left: 1 }) { mut v =>
+                a.draw_preview(mut v, text_cols, body.to_u64())
+            }
+        }
+    }
+}
+
+priv fn Activity.draw_list<Msg>(mut a: Activity, mut v: tui.View<Msg>, height: u64) {
+    let list = a.lists[a.view].clone()
+    if !list.problem.is_empty() {
+        v.text_untrusted(list.problem, wrap: true, width: .Fill, foreground: v.theme.warn.foreground)
+        return
+    }
+    if list.changes.is_empty() {
+        v.text(advice(a.view), wrap: true, width: .Fill, foreground: v.theme.quiet.foreground)
+        return
+    }
+    let top = std.num.min(list.top, list.selected)
+    if list.selected >= top + height { top = list.selected + 1 - height }
+    a.lists[a.view].top = top
+    for i in top..std.num.min(top + height, list.changes.len()) {
+        let change = list.changes[i].clone()
+        let row = ""
+        push_column(mut row, a.when(change), 12)
+        if a.view != DELETED { push_column(mut row, verb(change.what), 9) }
+        row.push(std.text.escape_term_hazards(name_and_folder(change.path)))
+        v.text_untrusted(row, width: .Fill, reverse: i == list.selected)
+    }
+}
+
+priv fn Activity.draw_preview<Msg>(mut a: Activity, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    let .Some(change) = a.current() else { return }
+    let quiet = v.theme.quiet.foreground
+    let title = std.text.escape_term_hazards(change.path)
+    if change.what is .Renamed { title.push(", was ${std.text.escape_term_hazards(change.old_path)}") }
+    v.text_untrusted(title, foreground: quiet)
+    a.height = std.num.max(rows, 2) - 1
+    if !a.problem.is_empty() {
+        v.text_untrusted(a.problem, wrap: true, width: .Fill)
+        return
+    }
+    if a.lines.is_empty() {
+        v.text(if a.view == DELETED { "The note was empty." } else { "The text did not change." }, foreground: quiet)
+        return
+    }
+    a.draw_lines(mut v, cols)
+}
+
+priv fn Activity.draw_lines<Msg>(mut a: Activity, mut v: tui.View<Msg>, cols: u64) {
+    let shown: Vec<vein.history.DiffLine> = []
+    for line in a.lines {
+        let mark = match line.kind {
+            .Same => "  ",
+            .Added => "+ ",
+            .Removed => "- ",
+        }
+        for part in vein.editor.wrapped(line.text, cols) {
+            shown.push(vein.history.DiffLine { kind: line.kind, text: "$mark$part" })
+            mark = "  "
+        }
+    }
+    let most = if shown.len() > a.height { shown.len() - a.height } else { 0 }
+    a.scroll = std.num.min(a.scroll, most)
+    for i in a.scroll..std.num.min(a.scroll + a.height, shown.len()) {
+        let color = match shown[i].kind {
+            .Same => v.theme.text.foreground,
+            .Added => v.theme.ok.foreground,
+            .Removed => v.theme.danger.foreground,
+        }
+        v.text_untrusted(shown[i].text, foreground: color)
+    }
+}
