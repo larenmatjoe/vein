@@ -1,29 +1,85 @@
+<div align="center">
+
 # Vein
 
-A note-taking app for the terminal, in the spirit of Obsidian, with git built in.
+**Linked Markdown notes in your terminal, with git built in.**
 
-- Notes are plain Markdown files in a normal folder. No database, no lock-in.
-- Every save is recorded in git, so you can look back, compare, restore and undelete.
-- `[[links]]` connect notes, and each note shows which others link to it.
-- Tasks from all notes on one screen, tags, daily notes, full-text search, preview and PDF export.
+![Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-7d2a36)
+![Linux x86-64](https://img.shields.io/badge/Linux-x86--64-7d2a36)
+![Notes: plain Markdown](https://img.shields.io/badge/notes-plain_Markdown-7d2a36)
+
+[Features](#features) · [Installation](#installation) · [Running](#running) · [Usage](#usage) · [Development](#development)
+
+<img src="docs/images/hero.gif" width="860" alt="Opening a note, linking it to another with [[, saving a version, following the link and previewing it">
+
+</div>
+
+A note-taking app in the spirit of Obsidian. Notes are plain Markdown files in a normal folder: no
+database, no lock-in. Every save is recorded in git, so you can look back, compare, restore and undelete.
+
+## Features
+
+- **Links:** `[[links]]` connect notes, and each note shows which others link to it.
+- **History:** every save is a version you can compare, name and restore.
+- **Tasks:** every `- [ ]` from all your notes, on one screen.
+- **Search:** full text, note names and `#tags`.
+- **Preview and PDF:** read a note formatted, or export it.
+- **Daily notes:** today's note is one key away.
+
+### Every save is a version
+
+`Ctrl+G` shows what changed and when. Give a version a name, or put it back into the editor.
+
+<div align="center">
+<img src="docs/images/history.gif" width="760" alt="Looking through the versions of a note, naming one and restoring it">
+</div>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/line-dates.png" alt="A note with the date each line last changed"></td>
+<td width="50%"><img src="docs/images/all-notes.png" alt="Recent changes in all notes, with tabs for deleted notes and this day in earlier years"></td>
+</tr>
+<tr>
+<td align="center">When each line last changed</td>
+<td align="center">Recent changes and deleted notes, in the whole folder</td>
+</tr>
+</table>
+
+### Tasks from all your notes
+
+`Ctrl+K` gathers them by date. Ticking one changes its note.
+
+<div align="center">
+<img src="docs/images/tasks.gif" width="760" alt="Tasks grouped by overdue, today, later and no date; one is ticked, and another is opened in its note">
+</div>
+
+### Search everything
+
+`Ctrl+F` searches the text of all notes as you type.
+
+<div align="center">
+<img src="docs/images/search.png" width="760" alt="Search results for the word soil, with each match highlighted">
+</div>
+
+### Preview, then PDF
+
+`Ctrl+E` shows the note formatted. `P` makes a PDF beside it.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/preview.png" alt="A note shown formatted in the terminal"></td>
+<td width="50%"><img src="docs/images/pdf.png" alt="The same note as a PDF page"></td>
+</tr>
+<tr>
+<td align="center">In the terminal</td>
+<td align="center">As a PDF</td>
+</tr>
+</table>
+
+## Installation
 
 Vein is written in [Blood](https://github.com/anomalyco/blood), a young language that is still changing,
 so this project uses exactly version 0.0.28.
-
-```
-vein             ideas/blood.md ●
-▾ ideas         │ # Blood
-    blood       │
-    editor      │ A systems language. See [[editor]] for the first project.
-▸ journal       │
-  readme        │ - [ ] read the guide due:2027-01-05
-                │
-                │ Backlinks (1)   ^B to choose
-                │ readme.md  started learning [[blood]]
-Saved as version 8fdcb05     F1 help  ^S save  ^P open  ^F find  ^E view  ^G history  ^Q quit
-```
-
-## Installation
 
 ### What you need
 
@@ -167,7 +223,7 @@ src/
   main.blood         starts the program
   core/              notes, links, search, git and PDF
   screens/           the app, the editor and every other screen
-docs/                see below
+docs/                see below; images/ has the pictures on this page
 build/               the built program (not in git)
 ```
 
