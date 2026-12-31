@@ -3,11 +3,11 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
-## 2026-12-31: Tested on Debian 13
+## 2026-12-31: Tested on Debian 13 and Fedora 45
 
-In a clean container, following the README as an ordinary user and without Nix: `install.sh` worked, all
-300 tests passed (git 2.47.3, Clang 19, Typst 0.15.1), and the installed program was used from an empty
-folder. Debian has no Typst package, so the README now says where to get it.
+In clean containers, following the README as an ordinary user and without Nix: `install.sh` worked, all
+300 tests passed (Debian: git 2.47.3, Clang 19; Fedora: git 2.98.0, Clang 23; Typst 0.15.1 on both), and the installed program was used from an empty
+folder. Neither has a Typst package, so the README now says where to get it.
 
 ## 2026-12-31: Files arranged in folders
 

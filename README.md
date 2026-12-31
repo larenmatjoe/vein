@@ -29,18 +29,19 @@ Saved as version 8fdcb05     F1 help  ^S save  ^P open  ^F find  ^E view  ^G his
 
 | | For | How to get it |
 |---|---|---|
-| Linux, x86-64 | | Tested on NixOS and Debian 13. Blood also supports arm64 and macOS, but Vein was not tried there |
+| Linux, x86-64 | | Tested on NixOS, Debian 13 and Fedora 45. Blood also supports arm64 and macOS, but Vein was not tried there |
 | Blood 0.0.28 | Building | `curl -fsSL https://blood-lang.org/install.sh \| sh`. Blood fetches the version this project asks for |
 | [Nix](https://nixos.org), or Clang 16 or newer | Building | With Nix, `./dev` gets Clang by itself. This is the only way on NixOS |
 | git | Recording versions | Your system's packages |
-| [Typst](https://typst.app) | PDF export (optional) | On NixOS, add `typst` to your packages. Debian 13 has no package: use the [download](https://github.com/typst/typst/releases) |
+| [Typst](https://typst.app) | PDF export (optional) | On NixOS, add `typst` to your packages. Debian and Fedora have no package: use the [download](https://github.com/typst/typst/releases) |
 
 Without git, Vein still edits and saves notes, but keeps no versions.
 
-On Debian, this gets everything except Typst:
+On Debian and Fedora, this gets everything except Typst:
 
 ```sh
-sudo apt install clang git curl ca-certificates
+sudo apt install clang git curl ca-certificates     # Debian
+sudo dnf install clang git curl                     # Fedora
 curl -fsSL https://blood-lang.org/install.sh | sh
 ```
 
