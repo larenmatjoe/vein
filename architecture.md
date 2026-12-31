@@ -78,7 +78,8 @@ the screen.
 3. Keep commits where it changed. Load a limited number at a time.
 4. Produce line changes with the `diff` package.
 
-Following a note across renames is not in the first version.
+In a commit where the note is new, a deleted note with the same text is taken as its old name, and
+older commits are searched for that name.
 
 ## Backlinks
 

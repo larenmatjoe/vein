@@ -48,12 +48,12 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 
 ## Phase 4: Polish
 
-- [ ] 4.1 Rename a note and update links to it, as one commit
-- [ ] 4.2 Delete a note, recoverable from history
-- [ ] 4.3 Tags
-- [ ] 4.4 Daily note
-- [ ] 4.5 Link autocomplete after `[[`
-- [ ] 4.6 Help screen and README
+- [x] 4.1 Rename a note and update links to it, as one commit
+- [x] 4.2 Delete a note, recoverable from history
+- [x] 4.3 Tags
+- [x] 4.4 Daily note
+- [x] 4.5 Link autocomplete after `[[`
+- [x] 4.6 Help screen and README
 
 ## Phase 5: Desktop window
 

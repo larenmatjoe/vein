@@ -59,6 +59,11 @@ still opens the vault, with tracking off and the status bar saying so.
 | `Ctrl+F` | Search the text of all notes | 3 |
 | `Ctrl+E` | Toggle Markdown preview | 3 |
 | `Ctrl+B` | Choose a backlink | 3 |
+| `Ctrl+R` | Rename the open or selected note | 4 |
+| `Delete` | Delete the note selected in the list | 4 |
+| `Ctrl+D` | Today's note, `journal/YYYY-MM-DD.md` | 4 |
+| `Ctrl+T` | Find notes by tag | 4 |
+| `F1` | Help | 4 |
 
 ## Rules
 
@@ -77,6 +82,17 @@ still opens the vault, with tracking off and the status bar saying so.
 - If several notes share a name, Vein lets you pick.
 - Following a link to a missing note offers to create it.
 - Links inside code blocks and inline code are ignored.
+
+### Renaming and deleting
+- Renaming changes every link that would otherwise break or mean another note, in one commit.
+- Renaming never replaces another note, and needs saved changes first.
+- Deleting asks first. With tracking on, a note whose text cannot be recorded is not deleted.
+- Folders cannot be renamed or deleted.
+
+### Tags
+- `#tag` counts in text, not in code, links or headings, and needs something other than digits.
+  Tags in YAML front matter are not read.
+- Choosing a tag searches for its text, so `#cat` also finds `#cats`.
 
 ### Search
 - Ignores ASCII case, shows one result per line of a note, and stops at 200 with a message.
@@ -97,4 +113,5 @@ still opens the vault, with tracking off and the status bar saying so.
   Vein stays open so the reason can be read; quitting again works.
 - Restoring puts the old text into the editor as an unsaved change. Saving it adds a new
   commit; history is never rewritten.
+- History follows a note through renames.
 - Vein never pushes, pulls, resets, or switches branches.

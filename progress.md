@@ -3,6 +3,17 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2026-12-31: Phase 4 finished
+
+Rename, delete, tags, daily notes, link suggestions, help and a README. 202 tests pass, and each
+feature except tags was also used in the built program on real files.
+
+- **Renames and history:** history used to stop at a rename, which would have made a renamed note
+  look new. It now follows the note to its old name.
+- **Renaming links:** a rename can also make another note's name ambiguous. Links to that note are
+  changed to its full path, so they keep their meaning.
+- **Deleting:** refused when the text cannot be recorded first.
+
 ## 2026-12-31: Phase 3 finished
 
 Links, backlinks, full-text search and a Markdown preview. 184 tests pass, and every feature was
