@@ -31,7 +31,7 @@ the box on NixOS. Two files handle this:
 ```sh
 ./dev blood check                   # type check
 ./dev blood test                    # run tests
-./dev blood build vein.main -o vein # build the program
+./dev blood build vein.main -o build/vein # build the program
 ```
 
 Both work. The built program also runs outside the environment, because it links to Nix's own glibc.
@@ -55,8 +55,8 @@ official address and commit.
 | Does the `git` package read repositories made by git 2.56.1? | Yes, tested with real repositories |
 | Can `md.to_ansi` be shown inside a `tui` pane? | Not tested; needed for 3.7 |
 
-For line wrapping, the likely answer is our own editor widget over `ui.doc.Document`, which
-already provides text, edits and undo.
+Vein therefore has its own editor (`editor.blood`). It does not use `ui.doc.Document`, which keeps
+only 64 undo steps and does not group typed letters.
 
 ## Where to look things up
 

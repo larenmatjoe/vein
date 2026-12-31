@@ -3,6 +3,17 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2026-12-31: Phase 1 finished
+
+Vein can now open a folder, browse and edit its notes, and save them. 128 tests pass, and the
+built program was driven through a pseudo-terminal on real files. Git is not connected yet.
+
+- **Own editor:** Blood's text input does not wrap lines, and its document type keeps only 64 undo
+  steps, one per letter. `editor.blood` wraps between words and undoes a word at a time.
+- **Ctrl+C:** `tui` quits on it at once by default. Vein asks about unsaved changes first.
+- **Reloading:** taking the version on disk can be undone with Ctrl+Z.
+- **Mouse:** left to the terminal, so text can still be selected and copied.
+
 ## 2026-12-31: Phase 0 finished, core modules written
 
 104 tests pass. The app opens, edits text, runs git, resizes, and quits cleanly in a

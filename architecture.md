@@ -23,6 +23,7 @@ desktop window can be a second one later.
 |---|---|---|
 | `vein.main` | Parse arguments, provide real services, start the app | everything |
 | `vein.app` | App state, `Msg` type, update function, drawing | `tui` |
+| `vein.editor` | Note text, cursor, undo, wrapping | `tui` (drawing only) |
 | `vein.vault` | List, read, write, create and rename notes; detect outside changes | filesystem |
 | `vein.links` | Find `[[links]]` in text, resolve them, keep the backlink index | nothing (pure) |
 | `vein.search` | Fuzzy file names, full-text search | `fuzzy` |

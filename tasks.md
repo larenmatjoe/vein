@@ -17,13 +17,13 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 - [x] 1.1 `vault`: list notes, skipping hidden files
 - [x] 1.2 `vault`: read, atomic write, create
 - [x] 1.3 `vault`: detect that a file changed on disk
-- [ ] 1.4 App layout: file tree, editor, status bar
-- [ ] 1.5 Open a note from the tree
-- [ ] 1.6 Edit and save, with unsaved marker
-- [ ] 1.7 New note (module done, no screen yet)
-- [ ] 1.8 Quick open with fuzzy matching (matching done, no screen yet)
-- [ ] 1.9 Confirm dialogs: quit with unsaved changes, file changed on disk
-- [ ] 1.10 Wrap long lines in the editor (`tui` input only scrolls sideways)
+- [x] 1.4 App layout: file tree, editor, status bar
+- [x] 1.5 Open a note from the tree
+- [x] 1.6 Edit and save, with unsaved marker
+- [x] 1.7 New note
+- [x] 1.8 Quick open with fuzzy matching
+- [x] 1.9 Confirm dialogs: quit with unsaved changes, file changed on disk
+- [x] 1.10 Wrap long lines in the editor (`tui` input only scrolls sideways)
 
 ## Phase 2: Git tracking
 
