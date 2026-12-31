@@ -277,3 +277,36 @@ test "a task is not ticked in a note with unsaved changes, or one that changed" 
         assert a.screen is .Main && a.open == "a.md"
     }
 }
+
+test "a deleted note is listed and brought back, without replacing anything" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), true)?
+        let note = std.path.join(tmp.path(), "a.md")
+        press(mut a, terminal.KEY_DELETE, 0)
+        press(mut a, 'y', 0)
+        assert !std.sys.Fs.exists(note)?
+        // With no note open, Ctrl+G shows all notes.
+        ctrl_key(mut a, 'g')
+        assert a.screen is .Activity && screen(mut a).contains("a.md")
+        press(mut a, '2', 0)
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert screen(mut a).contains("R brings it back") && !std.sys.Fs.exists(note)?
+        put(note, "someone else's\n")?
+        press(mut a, 'r', 0)
+        assert screen(mut a).contains("Not restored")
+        assert disk(note)? == "someone else's\n"
+        std.sys.Fs.remove(note)?
+        press(mut a, 'r', 0)
+        assert disk(note)? == "one\n"
+        assert a.open == "a.md" && a.screen is .Main && screen(mut a).contains("Restored a.md")
+        assert git(tmp.path(), ["status", "--porcelain"])? == ""
+        assert log(tmp.path())? == "Create a.md\nDelete a.md\nCreate a.md\n"
+        // From a note's own history, A shows all notes.
+        ctrl_key(mut a, 'g')
+        press(mut a, 'a', 0)
+        assert a.screen is .Activity
+    }
+}
