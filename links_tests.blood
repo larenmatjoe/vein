@@ -1,0 +1,394 @@
+namespace vein.links
+
+/// Checks that the text holds exactly one link, and returns it.
+priv fn only_link(text: str) -> Link {
+    let links = find_links(text)
+    assert links.len() == 1
+    links[0].clone()
+}
+
+priv fn targets(text: str) -> str {
+    let names = [link.target.clone() for link in find_links(text)]
+    std.text.join(names, ",")
+}
+
+/// The target of the link at the offset, or "" when there is none.
+priv fn target_at(text: str, offset: u64) -> str {
+    if link_at(text, offset) is .Some(link) { link.target.clone() } else { "" }
+}
+
+// Parsing
+
+test "a plain link" {
+    let link = only_link("see [[editor]] now")
+    assert link.target == "editor"
+    assert link.heading == ""
+    assert link.label == ""
+    assert link.start == 4
+    assert link.end == 14
+}
+
+test "a link with a label" {
+    let link = only_link("[[ideas/blood|the language]]")
+    assert link.target == "ideas/blood"
+    assert link.label == "the language"
+    assert link.heading == ""
+}
+
+test "a link with a heading" {
+    let link = only_link("[[blood#Getting started]]")
+    assert link.target == "blood"
+    assert link.heading == "Getting started"
+    assert link.label == ""
+}
+
+test "a link with a heading and a label" {
+    let link = only_link("[[blood#Types|the types]]")
+    assert link.target == "blood"
+    assert link.heading == "Types"
+    assert link.label == "the types"
+}
+
+test "a # or | after the bar belongs to the label" {
+    let link = only_link("[[blood|issue #4 | open]]")
+    assert link.target == "blood"
+    assert link.heading == ""
+    assert link.label == "issue #4 | open"
+}
+
+test "spaces around the parts are dropped" {
+    let link = only_link("[[ blood # Types | the types ]]")
+    assert link.target == "blood"
+    assert link.heading == "Types"
+    assert link.label == "the types"
+}
+
+test "a heading or label left blank counts as absent" {
+    let link = only_link("[[blood#|]]")
+    assert link.target == "blood"
+    assert link.heading == ""
+    assert link.label == ""
+}
+
+test "an escaped bar in a table still starts the label" {
+    let link = only_link("| [[blood\\|lang]] |")
+    assert link.target == "blood"
+    assert link.label == "lang"
+    let both = only_link("| [[blood#Types\\|lang]] |")
+    assert both.heading == "Types"
+    assert both.label == "lang"
+}
+
+test "links come in order, also when they touch" {
+    assert targets("[[a]][[b]] and\n[[c]]") == "a,b,c"
+}
+
+test "offsets cover the whole link" {
+    let text = "one [[a]] two\nthree [[b#h|l]]!"
+    let links = find_links(text)
+    assert links.len() == 2
+    assert text[links[0].start..links[0].end] == "[[a]]"
+    assert text[links[1].start..links[1].end] == "[[b#h|l]]"
+}
+
+test "no links in empty or plain text" {
+    assert find_links("").is_empty()
+    assert find_links("plain [text](url) and [x]").is_empty()
+}
+
+// Malformed links
+
+test "empty links are not links" {
+    assert find_links("[[]]").is_empty()
+    assert find_links("[[  ]]").is_empty()
+    assert find_links("[[|text]]").is_empty()
+    assert find_links("[[#]]").is_empty()
+    assert find_links("[[ # |text]]").is_empty()
+}
+
+test "unclosed brackets are not links" {
+    assert find_links("[[").is_empty()
+    assert find_links("[[a").is_empty()
+    assert find_links("[[a]").is_empty()
+    assert find_links("[[a] ]").is_empty()
+    assert find_links("[a]]").is_empty()
+    assert find_links("[").is_empty()
+}
+
+test "a link does not span lines" {
+    assert find_links("[[a\nb]]").is_empty()
+    assert find_links("[[a\r\nb]]").is_empty()
+    assert targets("[[a\n[[b]]") == "b"
+}
+
+test "an unclosed link does not hide the next one" {
+    assert targets("[[a [[b]]") == "b"
+    let link = only_link("[[[b]]]")
+    assert link.target == "b"
+    assert link.start == 1
+    assert link.end == 6
+}
+
+test "an escaped bracket does not open a link" {
+    assert find_links("\\[[a]]").is_empty()
+    assert targets("\\\\[[a]]") == "a"
+}
+
+// Non-ASCII text
+
+test "non-ASCII text around and inside a link" {
+    let text = "日本 – é [[café#Überblick|naïve 🙂]] ü"
+    let link = only_link(text)
+    assert link.target == "café"
+    assert link.heading == "Überblick"
+    assert link.label == "naïve 🙂"
+    assert text[link.start..link.end] == "[[café#Überblick|naïve 🙂]]"
+}
+
+test "offsets count bytes" {
+    let link = only_link("é[[ü]]é")
+    assert link.start == 2
+    assert link.end == 8
+}
+
+test "non-ASCII text next to every kind of marker" {
+    assert find_links("é[[ü").is_empty()
+    assert find_links("[[ü]é").is_empty()
+    assert find_links("\\é`é`é[é").is_empty()
+    assert find_links("é\n```é\né[[ü]]é").is_empty()
+    assert targets("é `ü` [[日本]]") == "日本"
+}
+
+// Code
+
+test "links in inline code are ignored" {
+    assert targets("`[[a]]` [[b]]") == "b"
+    assert targets("``x ` [[a]]`` [[b]]") == "b"
+    assert targets("```[[a]]``` [[b]]") == "b"
+}
+
+test "an unmatched backtick is plain text" {
+    assert targets("` [[a]]") == "a"
+    assert targets("`` [[a]] `") == "a"
+    assert targets("\\`[[a]]\\`") == "a"
+}
+
+test "inline code can run over a line, but not out of its paragraph" {
+    assert targets("`x\n[[a]]` [[b]]") == "b"
+    assert targets("a ` b\n\n[[a]] ` c") == "a"
+    assert targets("- a ` b\n- [[a]] ` c") == "a"
+    assert targets("# a ` b\n[[a]] ` c") == "a"
+}
+
+test "code between the brackets" {
+    assert find_links("[[a `b]]` c").is_empty()
+    let link = only_link("[[a|the `b` one]]")
+    assert link.label == "the `b` one"
+}
+
+test "links in fenced code are ignored" {
+    assert targets("[[a]]\n```\n[[b]]\n```\n[[c]]") == "a,c"
+    assert targets("~~~ text\n[[b]]\n~~~\n[[c]]") == "c"
+    assert targets("```blood\r\n[[b]]\r\n```\r\n[[c]]") == "c"
+}
+
+test "an unclosed fence runs to the end" {
+    assert targets("[[a]]\n```\n[[b]]\n\n[[c]]\n") == "a"
+}
+
+test "only a matching fence closes a fence" {
+    assert targets("````\n```\n[[b]]\n````\n[[c]]") == "c"
+    assert targets("```\n~~~\n[[b]]\n```\n[[c]]") == "c"
+    assert targets("```\n``` not a close\n[[b]]\n```\n[[c]]") == "c"
+    assert targets("```\n        ```\n[[b]]\n```\n[[c]]") == "c"
+    assert targets("```\n[[b]]\n`````\n[[c]]") == "c"
+}
+
+test "two backticks are not a fence" {
+    assert targets("``\n\n[[a]]") == "a"
+}
+
+test "fences in lists and quotes" {
+    assert targets("- x\n    ```\n    [[b]]\n    ```\n- [[c]]") == "c"
+    assert targets("- ```\n  [[b]]\n  ```\n\n[[c]]") == "c"
+    assert targets("1. ```\n   [[b]]\n   ```\n\n[[c]]") == "c"
+    assert targets("> ```\n> [[b]]\n> ```\n> [[c]]") == "c"
+    assert targets("> ```\n> [[b]]\n\n[[c]]") == "c"
+}
+
+test "links in headings, lists and quotes count" {
+    assert targets("# [[a]]\n- [[b]]\n1. [[c]]\n> [[d]]") == "a,b,c,d"
+}
+
+// link_at
+
+test "link_at finds the link under the cursor" {
+    let text = "é [[a]] [[b]]"
+    assert link_at(text, 2).is_none()
+    assert target_at(text, 3) == "a"
+    assert target_at(text, 7) == "a"
+    assert link_at(text, 8).is_none()
+    assert target_at(text, 9) == "b"
+    assert link_at(text, 14).is_none()
+    assert link_at(text, 999).is_none()
+}
+
+test "link_at with the cursor inside a character" {
+    let text = "[[é]]"
+    assert link_at(text, 3).is_some()
+}
+
+test "link_at ignores code" {
+    assert link_at("`[[a]]`", 3).is_none()
+}
+
+// resolve
+
+test "a name matches the file name in any folder, ignoring ASCII case" {
+    let paths: Vec<str> = ["readme.md", "ideas/Blood.md", "ideas/editor.md"]
+    assert resolve("blood", paths) == .One("ideas/Blood.md")
+    assert resolve("README", paths) == .One("readme.md")
+    assert resolve("nothing", paths) == .Missing
+    assert resolve("ideas", paths) == .Missing
+    assert resolve("edit", paths) == .Missing
+}
+
+test "an empty target or vault resolves to nothing" {
+    let none: Vec<str> = []
+    let paths: Vec<str> = ["a.md"]
+    assert resolve("a", none) == .Missing
+    assert resolve("", paths) == .Missing
+    assert resolve("  ", paths) == .Missing
+}
+
+test "a target with a slash matches the path from the vault root" {
+    let paths: Vec<str> = ["todo.md", "work/todo.md", "old/work/todo.md"]
+    assert resolve("work/todo", paths) == .One("work/todo.md")
+    assert resolve("Work/TODO", paths) == .One("work/todo.md")
+    assert resolve("home/todo", paths) == .Missing
+    assert resolve("/todo", paths) == .One("todo.md")
+}
+
+test "several notes with one name" {
+    let paths: Vec<str> = ["a/todo.md", "b/x.md", "b/Todo.md"]
+    let want: Vec<str> = ["a/todo.md", "b/Todo.md"]
+    assert resolve("todo", paths) == .Many(want)
+}
+
+test "the .md ending is optional in a target" {
+    let paths: Vec<str> = ["a/v1.0.md", "b/x.MD"]
+    assert resolve("v1.0", paths) == .One("a/v1.0.md")
+    assert resolve("v1.0.md", paths) == .One("a/v1.0.md")
+    assert resolve("a/v1.0.md", paths) == .One("a/v1.0.md")
+    assert resolve("x", paths) == .One("b/x.MD")
+}
+
+test "non-ASCII names match exactly, with ASCII case ignored" {
+    let paths: Vec<str> = ["日本/Café.md", "é.md", "🙂.md"]
+    assert resolve("café", paths) == .One("日本/Café.md")
+    assert resolve("日本/CAFé", paths) == .One("日本/Café.md")
+    assert resolve("é", paths) == .One("é.md")
+    assert resolve("É", paths) == .Missing
+    assert resolve("🙂", paths) == .One("🙂.md")
+}
+
+// heading_offset
+
+test "heading_offset finds the start of the heading line" {
+    let text = "# Blood\n\nintro\n\n## Getting Started ##\ntext\n"
+    assert heading_offset(text, "Blood") == .Some(0)
+    assert heading_offset(text, "getting started") == .Some(16)
+    assert heading_offset(text, " Getting Started ") == .Some(16)
+    assert heading_offset(text, "intro").is_none()
+    assert heading_offset(text, "Getting").is_none()
+    assert heading_offset(text, "").is_none()
+}
+
+test "heading_offset takes the first of equal headings" {
+    assert heading_offset("x\n# A\n## A\n", "a") == .Some(2)
+}
+
+test "heading_offset counts bytes and accepts non-ASCII headings" {
+    assert heading_offset("é\n# Überblick 🙂\n", "Überblick 🙂") == .Some(3)
+}
+
+test "heading_offset needs a real heading" {
+    assert heading_offset("#tag\n", "tag").is_none()
+    assert heading_offset("####### seven\n", "seven").is_none()
+    assert heading_offset("```\n# code\n```\n", "code").is_none()
+    assert heading_offset("```\n# code\n", "code").is_none()
+    assert heading_offset("#\n", "x").is_none()
+}
+
+test "heading_offset keeps a # that is part of the text" {
+    assert heading_offset("## C#\r\n", "C#") == .Some(0)
+}
+
+// Backlinks
+
+test "backlinks give the note and the trimmed line" {
+    let paths: Vec<str> = ["blood.md", "readme.md", "ideas/editor.md"]
+    let ix = LinkIndex.new()
+    ix.update("readme.md", "# Notes\n\n  started learning [[Blood]] é  \r\nmore")
+    ix.update("ideas/editor.md", "written in [[blood#Types|it]]")
+    ix.update("blood.md", "no links")
+    let back = ix.backlinks("blood.md", paths)
+    assert back.len() == 2
+    assert back[0].from == "ideas/editor.md"
+    assert back[0].line == "written in [[blood#Types|it]]"
+    assert back[1].from == "readme.md"
+    assert back[1].line == "started learning [[Blood]] é"
+}
+
+test "a line is listed once, two lines twice" {
+    let paths: Vec<str> = ["a.md", "b.md"]
+    let ix = LinkIndex.new()
+    ix.update("b.md", "[[a]] and [[a|again]]\n[[a]] later")
+    let back = ix.backlinks("a.md", paths)
+    assert back.len() == 2
+    assert back[0].line == "[[a]] and [[a|again]]"
+    assert back[1].line == "[[a]] later"
+}
+
+test "update replaces and remove forgets" {
+    let paths: Vec<str> = ["a.md", "b.md", "c.md"]
+    let ix = LinkIndex.new()
+    ix.update("c.md", "[[a]]")
+    assert ix.backlinks("a.md", paths).len() == 1
+    ix.update("c.md", "[[b]]")
+    assert ix.backlinks("a.md", paths).is_empty()
+    assert ix.backlinks("b.md", paths).len() == 1
+    ix.remove("c.md")
+    assert ix.backlinks("b.md", paths).is_empty()
+    ix.remove("never-there.md")
+}
+
+test "an ambiguous link counts for each note it names" {
+    let paths: Vec<str> = ["x/todo.md", "y/todo.md", "n.md"]
+    let ix = LinkIndex.new()
+    ix.update("n.md", "[[todo]]\n[[x/todo]]")
+    assert ix.backlinks("x/todo.md", paths).len() == 2
+    assert ix.backlinks("y/todo.md", paths).len() == 1
+}
+
+test "backlinks follow the current list of notes" {
+    let before: Vec<str> = ["n.md"]
+    let after: Vec<str> = ["n.md", "new.md"]
+    let ix = LinkIndex.new()
+    ix.update("n.md", "[[new]]")
+    assert ix.backlinks("new.md", before).is_empty()
+    assert ix.backlinks("new.md", after).len() == 1
+}
+
+test "links in code are not backlinks" {
+    let paths: Vec<str> = ["a.md", "b.md"]
+    let ix = LinkIndex.new()
+    ix.update("b.md", "`[[a]]`\n```\n[[a]]\n```\n")
+    assert ix.backlinks("a.md", paths).is_empty()
+}
+
+test "a heading alone links into the same note" {
+    let links = find_links("see [[#Setup|below]]")
+    assert links == [Link { target: "", heading: "Setup", label: "below", start: 4, end: 20 }]
+    assert resolve("", ["a.md"]) == Resolved.Missing
+}
