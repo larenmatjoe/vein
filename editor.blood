@@ -363,6 +363,11 @@ priv fn shown(text: str, from: u64, to: u64) -> str {
     if terminal.has_term_hazard(wide) { terminal.sanitize(wide) } else { wide }
 }
 
+/// A line of text cut into rows of at most `width` columns, ready to show.
+pub fn wrapped(text: str, width: u64) -> Vec<str> {
+    [shown(text, r.start, r.end) for r in wrap(text, std.num.max(width, 1))]
+}
+
 /// Draws the rows around the cursor. The last column is kept free for a cursor after a full row.
 pub fn Editor.draw<Msg>(mut e: Editor, mut v: tui.View<Msg>, cols: u16, rows: u16, active: bool) {
     let width = std.num.max(cols.to_u64(), 2) - 1

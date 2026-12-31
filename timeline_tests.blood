@@ -1,0 +1,20 @@
+namespace vein.timeline
+
+test "only lines near a change are kept" {
+    let all: Vec<vein.history.DiffLine> = []
+    for i in 0..20u64 {
+        all.push(vein.history.DiffLine { kind: if i == 10 { .Added } else { .Same }, text: "$i" })
+    }
+    let texts = [l.text.clone() for l in near_changes(all)]
+    assert std.text.join(texts, " ") == "⋯ 7 8 9 10 11 12 13 ⋯"
+}
+
+test "ages are short, and dates after a week" {
+    assert age(100, 130) == "just now"
+    assert age(100, 90) == "just now"
+    assert age(0, 120) == "2 min ago"
+    assert age(0, 7200) == "2 h ago"
+    assert age(0, 90000) == "yesterday"
+    assert age(0, 259200) == "3 days ago"
+    assert age(0, 9999999) == "1970-01-01"
+}

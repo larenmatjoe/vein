@@ -27,6 +27,7 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(inbox)
 
         let app = vein.app.App.new(vault)
+        app.find_git()
         let status = tui.run(
             mut rt, mut app, config, wake, inbox,
             { mut a, mut v => a.draw(mut v) },

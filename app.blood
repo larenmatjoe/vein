@@ -22,7 +22,12 @@ pub enum Modal {
     Unsaved { next: Next }
     /// The file changed outside Vein since it was read.
     DiskChanged { next: Next }
+    /// The vault is not in a git repository.
+    AskInit
 }
+
+/// Whether saves are recorded in git.
+pub enum Tracking { On { tracker: vein.history.Tracker }, Off { reason: str } }
 
 /// A line of the note list. `path` of a folder has no trailing "/".
 pub struct TreeRow { pub path: str, pub name: str, pub depth: u64, pub folder: bool }
@@ -37,6 +42,10 @@ pub struct App {
     pub loaded: str
     pub editor: vein.editor.Editor
     pub status: str
+    pub tracking: Tracking
+    /// The history screen, and whether it is showing.
+    pub timeline: vein.timeline.Timeline
+    pub in_history: bool
     priv closed: Set<str>
     priv rows: Vec<TreeRow>
     priv selected: u64
@@ -54,10 +63,31 @@ pub fn App.new(move vault: vein.vault.Vault) -> App {
     let a = App {
         vault: vault, focus: .Tree, modal: .None, open: "", loaded: "",
         editor: vein.editor.Editor.new(""), status: status, closed: Set.new(), rows: [], selected: 0,
-        tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
+        tracking: .Off { reason: "changes are not tracked" }, timeline: vein.timeline.Timeline.empty(),
+        in_history: false, tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
     }
     a.rows = tree_rows(a.vault.notes, a.closed)
     a
+}
+
+/// Looks for the vault's git repository. Without one, asks whether to create it.
+pub fn App.find_git(mut a: App) needs { std.sys.Env, std.sys.Process } {
+    let found = vein.history.detect(a.vault.root)
+    match move found {
+        .Tracked(t) => a.tracking = .On { tracker: t }
+        .NoRepo => a.modal = .AskInit
+        .GitMissing => a.tracking = .Off { reason: "git is not installed, so changes are not tracked" }
+    }
+}
+
+priv fn App.create_repo(mut a: App) needs { std.sys.Env, std.sys.Process } {
+    try {
+        let t = vein.history.init(a.vault.root)?
+        a.tracking = .On { tracker: t }
+        a.status = "Every save is now recorded"
+    } catch {
+        vein.history.GitFailed { reason } => a.status = "Not tracked: $reason"
+    }
 }
 
 pub fn App.is_unsaved(a: App) -> bool { !a.open.is_empty() && a.editor.text() != a.loaded }
@@ -184,14 +214,39 @@ priv fn App.go(mut a: App, move next: Next) -> tui.Action needs { std.sys.Fs } {
     }
 }
 
-/// Saves the open note, then does `next` if that worked.
-priv fn App.save(mut a: App, force: bool, move next: Next) -> tui.Action needs { std.sys.Fs } {
+/// Records the note as it is on disk. Returns what to show, and whether that worked.
+priv fn App.commit(a: App) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .On { tracker } = a.tracking else { return ("Saved (not tracked)", true) }
+    try {
+        let done = tracker.commit_note(a.open)?
+        match move done {
+            .Done { id } => ("Saved as version ${id[0..7]}", true)
+            .NothingToCommit => ("No changes to save", true)
+        }
+    } catch {
+        vein.history.GitFailed { reason } => ("Saved, but not recorded: $reason", false)
+    }
+}
+
+/// Records what is on disk before it is replaced, so text written outside Vein, or before the
+/// note was tracked, is in the history too. If this fails, the commit after saving says why.
+priv fn App.commit_before(a: App, force: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let on_disk = a.vault.read(a.open) ?? ""
+    if on_disk.is_empty() || (on_disk != a.loaded && !force) { return }
+    let _ = a.commit()
+}
+
+/// Saves the open note and records it, then does `next` if that worked.
+priv fn App.save(
+    mut a: App, force: bool, move next: Next,
+) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     a.modal = .None
     if a.open.is_empty() {
         a.status = "No note is open"
         return .Redraw
     }
     let text = a.editor.text().to_owned()
+    if text != a.loaded { a.commit_before(force) }
     let result: vein.vault.SaveResult = try { a.vault.save(a.open, text, a.loaded, force)? } catch {
         std.sys.IoError { kind, .. } => {
             a.status = "Not saved: ${io_reason(kind)}"
@@ -200,10 +255,15 @@ priv fn App.save(mut a: App, force: bool, move next: Next) -> tui.Action needs {
     }
     match result {
         .Saved | .Unchanged => {
-            a.status = if result is .Saved { "Saved ${a.open}" } else { "No changes to save" }
             a.loaded = text
             a.list_changed()
-            a.go(next)
+            let (message, recorded) = a.commit()
+            a.status = message.clone()
+            // Stay, so the reason can be read. The text is saved, so quitting again works.
+            if !recorded && next is .Quit { return .Redraw }
+            let action = a.go(next)
+            if !recorded { a.status = message }
+            action
         }
         .ChangedOnDisk => {
             a.modal = .DiskChanged { next: next }
@@ -214,6 +274,63 @@ priv fn App.save(mut a: App, force: bool, move next: Next) -> tui.Action needs {
             .Redraw
         }
     }
+}
+
+// --- History -----------------------------------------------------------------------------------
+
+priv fn App.show_history(mut a: App) needs { std.sys.Clock, std.sys.Fs } {
+    if a.open.is_empty() {
+        a.status = "Open a note to see its history"
+        return
+    }
+    match a.tracking {
+        .Off { reason } => a.status = "No history: $reason"
+        .On { tracker } => {
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            try {
+                a.timeline = vein.timeline.Timeline.open(tracker, a.open, now)?
+                a.in_history = true
+                a.status = ""
+            } catch {
+                vein.history.GitFailed { reason } => a.status = "No history: $reason"
+            }
+        }
+    }
+}
+
+priv fn App.timeline_key(mut a: App, code: u32) -> tui.Action needs { std.sys.Fs } {
+    if code == terminal.KEY_ESCAPE {
+        a.in_history = false
+        return .Redraw
+    }
+    let .On { tracker } = a.tracking else { return .None }
+    let t = tracker.clone()
+    if code == 'r' || code == 'R' {
+        a.restore(t)
+        return .Redraw
+    }
+    a.timeline.key(t, code)
+    .Redraw
+}
+
+/// Puts the selected version into the editor as an unsaved change.
+priv fn App.restore(mut a: App, t: vein.history.Tracker) needs { std.sys.Fs } {
+    if a.timeline.versions.is_empty() { return }
+    let id = a.timeline.versions[a.timeline.selected].id.clone()
+    let text: str = try { t.text_at(id, a.open)? } catch {
+        vein.history.GitFailed { reason } => {
+            a.status = "Not restored: $reason"
+            return
+        }
+    }
+    a.in_history = false
+    a.focus = .Editor
+    if a.editor.text() == text {
+        a.status = "That version is the same as your text"
+        return
+    }
+    a.editor.replace_all(text)
+    a.status = "Restored. Ctrl+S keeps it, Ctrl+Z takes it back."
 }
 
 // --- Boxes -------------------------------------------------------------------------------------
@@ -277,14 +394,22 @@ priv fn App.reload(mut a: App) needs { std.sys.Fs } {
     a.status = "Reloaded. Ctrl+Z brings your version back."
 }
 
-priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs } {
-    if code == terminal.KEY_ESCAPE {
+priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if code == terminal.KEY_ESCAPE && !(a.modal is .AskInit) {
         a.modal = .None
         return .Redraw
     }
     let shown: Modal = std.mem.replace(mut a.modal, Modal.None)
     match move shown {
         .None => .Redraw
+        .AskInit => {
+            if code == 'y' || code == 'Y' {
+                a.create_repo()
+            } else if !(code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE) {
+                a.modal = .AskInit
+            }
+            .Redraw
+        }
         .Unsaved { next } => {
             if code == 's' || code == 'S' { return a.save(false, next) }
             if code == 'd' || code == 'D' {
@@ -335,7 +460,9 @@ priv fn ctrl(ev: terminal.Event, letter: u32) -> bool {
 }
 
 /// Handles one terminal event. `rx` holds the bytes a paste points into.
-pub fn App.event(mut a: App, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+pub fn App.event(
+    mut a: App, ev: terminal.Event, rx: [u8],
+) -> tui.Action needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if ev is .Paste { span } {
         let from = span.off.to_u64()
         let bytes = std.bytes.Bytes.from_vec(rx[from..from + span.len.to_u64()].to_vec())
@@ -346,9 +473,15 @@ pub fn App.event(mut a: App, ev: terminal.Event, rx: [u8]) -> tui.Action needs {
     // Ctrl+C would otherwise quit at once and lose unsaved text.
     if ctrl(ev, 'q') || ctrl(ev, 'c') {
         a.modal = .None
+        a.in_history = false
         return a.leave(Next.Quit)
     }
     if !(a.modal is .None) { return a.modal_key(code, mods, kind) }
+    if a.in_history { return a.timeline_key(code) }
+    if ctrl(ev, 'g') {
+        a.show_history()
+        return .Redraw
+    }
     if ctrl(ev, 's') { return a.save(false, Next.Stay) }
     if ctrl(ev, 'p') {
         a.show_pick()
@@ -382,7 +515,7 @@ priv fn App.paste(mut a: App, text: str) -> tui.Action {
             a.update_picks()
         }
         .NewNote => { a.input.paste(text) }
-        .None => if (a.focus is .Editor) { a.editor.paste(text) },
+        .None => if (a.focus is .Editor) && !a.in_history { a.editor.paste(text) },
         _ => return .None
     }
     .Redraw
@@ -392,12 +525,25 @@ priv fn App.paste(mut a: App, text: str) -> tui.Action {
 
 /// Rows used by the title and the status bar.
 const CHROME_ROWS: u16 = 2
+const KEYS: str = "^S save  ^G history  ^P open  ^N new  ^Q quit"
 
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let rows = if v.rows > CHROME_ROWS { v.rows - CHROME_ROWS } else { 1 }
     let tree_cols = std.num.min(30, v.cols / 3)
     let edit_cols = if v.cols > tree_cols + 2 { v.cols - tree_cols - 2 } else { 1 }
     let quiet = v.theme.quiet.foreground
+    if a.in_history {
+        v.col(tui.Box.fill()) { mut v =>
+            v.text_untrusted("History: ${a.open}", bold: true)
+            let cols = v.cols
+            a.timeline.draw(mut v, cols, rows)
+            v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+                v.text_untrusted(a.status, width: .Fill)
+                v.text("↑↓ version  Space scroll  Enter whole text  R restore  Esc back", foreground: quiet)
+            }
+        }
+        return
+    }
     v.col(tui.Box.fill()) { mut v =>
         v.row(width: .Fill, height: .fixed(1)) { mut v =>
             v.box(width: .fixed(tree_cols + 2), height: .fixed(1)) { mut v => v.text("vein", bold: true) }
@@ -417,8 +563,14 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             }
         }
         v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
-            v.text_untrusted(a.status, width: .Fill)
-            v.text("^S save  ^P open  ^N new  ^Q quit", foreground: quiet)
+            let idle = match a.tracking {
+                .On { .. } => "",
+                .Off { reason } => reason.clone(),
+            }
+            let message = if a.status.is_empty() { idle } else { a.status.clone() }
+            v.text_untrusted(message, width: .Fill)
+            // A long message, such as why a commit failed, matters more than the hints.
+            if message.str_width() + 2 + KEYS.str_width() <= v.cols.to_u64() { v.text(KEYS, foreground: quiet) }
         }
         a.draw_modal(mut v)
     }
@@ -465,6 +617,10 @@ priv fn App.draw_modal(mut a: App, mut v: tui.View<Msg>) {
             v.text_untrusted("> ${a.input.text()}▏")
             if !a.status.is_empty() { v.text_untrusted(a.status, foreground: v.theme.warn.foreground) }
             v.text("Use folder/name for a folder.   Enter create   Esc cancel", foreground: quiet)
+        }
+        .AskInit => tui.kit.modal(mut v, "init", "Track changes with git?", width: width) { mut v =>
+            v.text_untrusted("${a.vault.root} is not in a git repository. Create one there, so every save is recorded?", wrap: true, width: .Fill)
+            v.text("Y create it   N continue without", bold: true)
         }
         .Unsaved { .. } => tui.kit.modal(mut v, "unsaved", "Unsaved changes", width: width) { mut v =>
             v.text_untrusted("${a.open} has changes that are not saved.", wrap: true, width: .Fill)
