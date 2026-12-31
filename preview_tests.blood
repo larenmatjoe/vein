@@ -1,0 +1,309 @@
+namespace vein.preview
+
+fn shown(mut p: Preview, cols: u16, rows: u16) -> tui.TestApp<u8> {
+    let app = tui.TestApp.new<u8>(cols, rows)
+    app.draw { mut v => v.col(tui.Box.fill()) { mut v => p.draw(mut v, cols, rows) } }
+    app
+}
+
+/// The screen for a note, without the blank rows below it.
+fn screen(note: str, cols: u16) -> str {
+    let p = Preview.empty()
+    p.show(note)
+    shown(mut p, cols, 60).text().trim_end()
+}
+
+fn names(look: Look) -> str {
+    let out = "${look.ink}".replace("Ink.", "")
+    if look.bold { out.push(" bold") }
+    if look.italic { out.push(" italic") }
+    if look.strike { out.push(" strike") }
+    if look.underline { out.push(" underline") }
+    out
+}
+
+/// Whether some row holds exactly `text` in one look.
+fn has(note: str, text: str, look: str) -> bool {
+    let p = Preview.empty()
+    p.show(note)
+    let _ = shown(mut p, 60, 20)
+    for row in p.rows {
+        let from: u64 = 0
+        for run in row.runs {
+            if row.text[from..run.end] == text && names(run.look) == look { return true }
+            from = run.end
+        }
+    }
+    false
+}
+
+fn numbered(n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push("line $i\n\n") }
+    out
+}
+
+test "headings lose their marks and stand out" {
+    assert screen("# One\ntext\n\n### Three\n\nTwo\n---\n", 20) == "One\n\ntext\n\nThree\n\nTwo"
+    assert has("# One", "One", "Accent bold underline")
+    assert has("## Two", "Two", "Accent bold")
+    assert has("### Three", "Three", "Title bold")
+}
+
+test "paragraphs are wrapped to the width between words" {
+    assert screen("one two three\nfour five\n\nsix", 9) == "one two\nthree\nfour five\n\nsix"
+    assert screen("abcdefghij", 4) == "abcd\nefgh\nij"
+    assert screen("hard  \nbreak", 20) == "hard\nbreak"
+}
+
+test "bold, italic, strikethrough and inline code" {
+    let note = "a **b** *c* ~~d~~ `e*f*` ***g***"
+    assert screen(note, 40) == "a b c d e*f* g"
+    assert has(note, "b", "Text bold")
+    assert has(note, "c", "Text italic")
+    assert has(note, "d", "Text strike")
+    assert has(note, "e*f*", "Code")
+    assert has(note, "g", "Text bold italic")
+}
+
+test "styles last across a wrapped row" {
+    let p = Preview.empty()
+    p.show("**one two**")
+    let _ = shown(mut p, 4, 5)
+    assert p.rows.len() == 2
+    assert p.rows[0].runs[0].look.bold && p.rows[1].runs[0].look.bold
+}
+
+test "code blocks keep their lines, spaces and marks" {
+    assert screen("```rust\nfn a() {\n\n    **b**\n}\n```\nend", 20) == "  fn a() {\n\n      **b**\n  }\n\nend"
+    assert has("```\nx = 1\n```", "x = 1", "Code")
+    assert screen("```\n\tx\n```", 20) == "      x"
+    assert screen("```\nnever closed", 20) == "  never closed"
+}
+
+test "lists show bullets, numbers and nesting" {
+    assert screen("- a\n- b\n  - c\n    - d\n- e", 20) == "• a\n• b\n  • c\n    • d\n• e"
+    assert screen("3. a\n4. b\n   - c", 20) == "3. a\n4. b\n   • c"
+    assert screen("- one two three\n- b", 9) == "• one two\n  three\n• b"
+    assert screen("- a\n\n- b\n\n  more\n\nend", 9) == "• a\n\n• b\n\n  more\n\nend"
+    assert screen("-\n- b", 9) == "•\n• b"
+    assert screen("- - a", 9) == "• • a"
+}
+
+test "task lists show whether they are done" {
+    assert screen("- [ ] a\n- [x] b\n1. [X] c", 20) == "[ ] a\n[x] b\n\n1. [x] c"
+}
+
+test "quotes have a bar on every row, also when nested or holding a list" {
+    assert screen("> one two\n>\n> - a\n> - b\n\nend", 8) == "│ one\n│ two\n│\n│ • a\n│ • b\n\nend"
+    assert screen("> a\n> > b", 20) == "│ a\n│\n│ │ b"
+}
+
+test "tables line up, and wrap when they are too wide" {
+    let note = "| Name | N |\n|:--|--:|\n| **a** | 10 |\n| `x\\|y` | 5 |\n| short |\n"
+    assert screen(note, 40) == "Name  │  N\n──────┼───\na     │ 10\nx|y   │  5\nshort │"
+    assert has(note, "a", "Text bold")
+    assert screen("| a | b |\n|---|---|\n| one two | c |", 7) == "a   │ b\n────┼──\none │ c\ntwo │"
+    // Wide characters take two columns.
+    assert screen("| 日本 | b |\n|---|---|\n| a | c |", 20) == "日本 │ b\n─────┼──\na    │ c"
+    // Too many columns for the screen: still readable.
+    assert screen("|a|b|c|d|\n|-|-|-|-|\n|1|2|3|4|", 5).contains("a")
+}
+
+test "it can show the text of the editor" {
+    let e = vein.editor.Editor.new("**a**")
+    let p = Preview.empty()
+    p.show(e.text())
+    e.insert("b")
+    assert shown(mut p, 9, 1).row(0) == "a"
+}
+
+test "rules fill the width" {
+    assert screen("a\n\n---\n\nb", 6) == "a\n\n──────\n\nb"
+}
+
+test "links show their text in the link colour" {
+    let note = "see [the *docs*](http://x.y) and <http://a.b>"
+    assert screen(note, 60) == "see the docs and http://a.b"
+    assert has(note, "the ", "Link underline")
+    assert has(note, "docs", "Link italic underline")
+    assert has(note, "http://a.b", "Link underline")
+    assert screen("[r]\n\n[r]: /later", 20) == "r"
+    assert screen("![a cat](cat.png) ![](dog.png)", 40) == "[image: a cat] [image: dog.png]"
+}
+
+test "wiki links show their label or their name in the link colour" {
+    let note = "**see [[my_note_a|the *note*]]** and [[b#part]], [[#top]]"
+    assert screen(note, 60) == "see the *note* and b#part, #top"
+    assert has(note, "the *note*", "Link bold underline")
+    assert has(note, "b#part", "Link underline")
+    assert screen("- [[a]]\n\n# [[b|c]]\n\n[[é日|ü]]", 20) == "• a\n\nc\n\nü"
+    assert screen("| x |\n|---|\n| [[a\\|b]] |", 20) == "x\n─\nb"
+    // A definition with the same name must not take the link over.
+    assert has("[[n]]\n\n[n]: /url", "n", "Link underline")
+}
+
+test "wiki links stay literal inside code" {
+    assert screen("`[[a|b]]` [[c]]", 40) == "[[a|b]] c"
+    assert screen("```\n[[a]]\n```\n\n    [[b|c]]", 40) == "  [[a]]\n\n  [[b|c]]"
+    assert has("text\n\n    [[b|c]]", "[[b|c]]", "Code")
+}
+
+test "the link colour of the theme reaches the screen" {
+    let p = Preview.empty()
+    p.show("[[a]]")
+    let app = shown(mut p, 10, 2)
+    let want = app.rt.view.theme.link.foreground.raw()
+    let found = false
+    for span in app.rt.view.decl.spans {
+        if span.fg == want { found = true }
+    }
+    assert found
+}
+
+test "front matter is left out, but only at the very top" {
+    assert screen("---\ntitle: x\n[[a]]: 1\n---\n# Hi", 20) == "Hi"
+    assert screen("---\r\na: b\r\n---\r\nHi", 20) == "Hi"
+    assert screen("---\n---\nHi", 20) == "Hi"
+    assert screen("a\n\n---\nb: c\n\n---\n", 5) == "a\n\n─────\n\nb: c\n\n─────"
+    assert screen("---\nnever closed", 5) == "─────\n\nnever\nclose\nd"
+    assert screen("---", 5) == "─────"
+}
+
+test "nothing in a note can control the terminal" {
+    let bad = "\u{1b}[31mred\u{1b}[0m \u{1b}]0;title\u{07} \u{9b}2J &#27;[2J&#x9b;5m \u{202e}x"
+    let note = "# $bad\n\n$bad `$bad` [[a|$bad]] [$bad](u) <b$bad>\n\n- $bad\n\n> $bad\n\n```\n$bad\n```\n\n|$bad|\n|--|\n|$bad|\n\n<div>$bad\n"
+    let p = Preview.empty()
+    p.show(note)
+    let app = shown(mut p, 50, 60)
+    assert app.contains("red")
+    assert p.rows.len() > 10
+    for row in p.rows { assert !terminal.has_term_hazard(row.text) }
+    for b in std.bytes.of_str(app.rt.view.decl.text) { assert b >= 32 && b != 127 }
+    // What was dropped does not shift the looks of what follows.
+    assert has("\u{1b}[31ma\u{1b}[0m **b**", "b", "Text bold")
+}
+
+test "text that looks like the link stand-ins is harmless" {
+    let note = "\u{fdd0}0\u{fdd1} &#xfdd0;9&#xfdd1; &#xfdd0;99999999999999999999999&#xfdd1; &#xfdd0; [[a]]"
+    assert screen(note, 60).ends_with("a")
+}
+
+test "keys scroll and stop at both ends" {
+    let p = Preview.empty()
+    p.show(numbered(20))
+    assert shown(mut p, 20, 5).row(0) == "line 0"
+    assert p.key(terminal.KEY_UP)
+    assert shown(mut p, 20, 5).row(0) == "line 0"
+    assert p.key(terminal.KEY_DOWN) && p.key(terminal.KEY_DOWN)
+    assert shown(mut p, 20, 5).row(0) == "line 1"
+    assert p.key(terminal.KEY_PAGE_DOWN)
+    assert shown(mut p, 20, 5).row(0) == "line 3"
+    assert p.key(' ')
+    assert shown(mut p, 20, 5).row(0) == "line 5"
+    assert p.key(terminal.KEY_PAGE_UP)
+    assert shown(mut p, 20, 5).row(0) == "line 3"
+    assert p.key(terminal.KEY_END) && p.key(terminal.KEY_DOWN) && p.key(terminal.KEY_PAGE_DOWN)
+    assert shown(mut p, 20, 5).row(4) == "line 19"
+    assert p.key(terminal.KEY_UP)
+    assert shown(mut p, 20, 5).row(1) == "line 17"
+    assert p.key(terminal.KEY_HOME)
+    assert shown(mut p, 20, 5).row(0) == "line 0"
+    assert !p.key('x') && !p.key(terminal.KEY_ENTER) && !p.key(terminal.KEY_LEFT)
+}
+
+test "a new text starts at the top, and an empty one shows nothing" {
+    let p = Preview.empty()
+    assert shown(mut p, 10, 3).text().trim().is_empty()
+    assert p.key(terminal.KEY_END)
+    p.show(numbered(20))
+    p.key(terminal.KEY_END)
+    let _ = shown(mut p, 10, 3)
+    p.show("new")
+    assert shown(mut p, 10, 3).row(0) == "new"
+    p.show("")
+    assert shown(mut p, 10, 3).text().trim().is_empty()
+}
+
+test "rows are made again only when the text or the width changes" {
+    let p = Preview.empty()
+    p.show("one two")
+    let _ = shown(mut p, 10, 3)
+    // Marks the rows, so making them again shows.
+    p.rows = []
+    p.show("one two")
+    p.key(terminal.KEY_DOWN)
+    assert shown(mut p, 10, 4).text().trim().is_empty()
+    assert shown(mut p, 5, 3).row(1) == "two"
+    p.rows = []
+    p.show("other")
+    assert shown(mut p, 5, 3).row(0) == "other"
+}
+
+test "a new width keeps the place in the note" {
+    let p = Preview.empty()
+    let note = ""
+    for i in 0..100u64 { note.push("word $i word word word word\n\n") }
+    p.show(note)
+    let _ = shown(mut p, 40, 10)
+    for _i in 0..100u64 { p.key(terminal.KEY_DOWN) }
+    assert shown(mut p, 40, 10).row(0) == "word 50 word word word word"
+    assert shown(mut p, 12, 10).contains("word 50")
+}
+
+const EVERYTHING: str = "---\na: b\n---\n# Té *st* 日本語 👩‍👩‍👧\n\npara **b\u{301}** ~~s~~ `c` [[n|é]] [l](u) ![i](j)  \nx<br>\n\n- a\n  1. [x] b\n     > q\n     > ```\n     > code 日本\n     > ```\n\n| a | 日本 | c |\n|:-:|--:|---|\n| [[x\\|y]] | **z** |\n\n***\n\n<div>\nraw\n</div>\n\n    indented"
+
+test "no size or cut-off note crashes it" {
+    for cols in 1..13u16 {
+        for rows in 1..4u16 {
+            let p = Preview.empty()
+            p.show(EVERYTHING)
+            let _ = shown(mut p, cols, rows)
+            p.key(terminal.KEY_END)
+            let _ = shown(mut p, cols, rows)
+        }
+    }
+    for end in 0..EVERYTHING.len() {
+        if !EVERYTHING.is_char_boundary(end) { continue }
+        let p = Preview.empty()
+        p.show(EVERYTHING[0..end])
+        let _ = shown(mut p, 9, 4)
+    }
+    let p = Preview.empty()
+    p.show("a")
+    let app = tui.TestApp.new<u8>(5, 5)
+    let _ = app.draw { mut v => p.draw(mut v, 0, 0) }
+}
+
+test "random Markdown never crashes it" (seed: u64, mut t: std.Tape) {
+    let parts = [
+        "# ", "- ", "1. ", "> ", "    ", "\t", "\n", "\n\n", "\n", "```", "`", "``", "*", "**", "_", "~~", "[[", "]]",
+        "[", "]", "(", ")", "|", "\n|--|:-:|\n", "---\n", "\\", "<b>", "<!--", "&#27;", "é", "日本", "👩‍👩‍👧", "\u{301}", "\u{1b}[2J",
+        "\r\n", "word ", "http://a.b ", "!", "[x] ", "[a]: b\n", "\u{fdd0}", "0", "\u{fdd1}", "\u{0}",
+    ]
+    for _note in 0..40u64 {
+        let note = ""
+        for _i in 0..t.pick(40) { note.push(parts[t.pick(parts.len())]) }
+        let p = Preview.empty()
+        p.show(note)
+        let _ = shown(mut p, (1 + t.pick(30)).to_u16(), 5)
+        for row in p.rows {
+            assert !terminal.has_term_hazard(row.text)
+            assert row.runs.is_empty() || row.runs[row.runs.len() - 1].end == row.text.len()
+        }
+    }
+}
+
+test "very deep nesting still ends, and shows the text" {
+    let deep = ">".repeat(20000)
+    deep.push(" x\n\n")
+    deep.push("- ".repeat(2000))
+    deep.push("y")
+    let p = Preview.empty()
+    p.show(deep)
+    let _ = shown(mut p, 20, 20)
+    let all = [r.text.clone() for r in p.rows]
+    let text = std.text.join(all, "\n")
+    assert text.contains("x") && text.contains("y")
+    assert text.len() < 1000
+}

@@ -1,0 +1,689 @@
+/// The Markdown preview: a note's text as styled rows, wrapped to the screen width.
+/// Touches no files. Rows are made again only when the text or the width changes.
+///
+/// It reads the parser's events, not the escape codes of `md.to_ansi`: those would have to be
+/// parsed again, have fixed colours, and no longer say what is code, so wiki links in code could
+/// not be told apart.
+namespace vein.preview
+
+/// Around the number of a wiki link while the Markdown is parsed. Unicode reserves both characters
+/// for uses like this one.
+priv const LINK_OPEN: str = "\u{fdd0}"
+priv const LINK_CLOSE: str = "\u{fdd1}"
+priv const MAX_LINK_DIGITS: u64 = 9
+priv const TAB: str = "    "
+
+/// What a piece of text is. It becomes a theme colour when drawn.
+@derive(Copy, Eq, Show)
+priv enum Ink { Text, Title, Accent, Quiet, Border, Link, Ok, Code }
+
+@derive(Copy, Eq)
+priv struct Look {
+    ink: Ink = .Text
+    bold: bool = false
+    italic: bool = false
+    strike: bool = false
+    underline: bool = false
+}
+
+/// The look of the text up to `end`, from where the run before it ends.
+@derive(Copy)
+priv struct Run { end: u64, look: Look }
+
+/// Text that is safe to show. The runs cover all of it.
+priv struct Line { text: str, runs: Vec<Run> }
+
+/// A wiki link as shown, and as written.
+priv struct Wiki { shown: str, source: str }
+
+pub struct Preview {
+    priv text: str
+    priv rows: Vec<Line>
+    priv stale: bool
+    priv width: u64
+    priv height: u64
+    priv top: u64
+}
+
+pub fn Preview.empty() -> Preview {
+    Preview { text: "", rows: [], stale: false, width: 80, height: 24, top: 0 }
+}
+
+/// Shows a text from its top.
+pub fn Preview.show(mut p: Preview, text: str) {
+    p.top = 0
+    if text == p.text { return }
+    // Copied by hand: a clone of a view, such as the editor's text, would still borrow it.
+    p.text = ""
+    p.text.push(text)
+    p.stale = true
+}
+
+priv fn layout(mut p: Preview) {
+    if !p.stale { return }
+    p.rows = render(p.text, p.width)
+    p.stale = false
+}
+
+priv fn last_top(p: Preview) -> u64 { p.rows.len().saturating_sub(p.height) }
+
+/// Handles a scrolling key. Returns false for a key the preview does not use.
+pub fn Preview.key(mut p: Preview, code: u32) -> bool {
+    layout(mut p)
+    let page = std.num.max(p.height, 2) - 1
+    let last = last_top(p)
+    if code == terminal.KEY_UP {
+        p.top = p.top.saturating_sub(1)
+    } else if code == terminal.KEY_DOWN {
+        p.top = std.num.min(p.top + 1, last)
+    } else if code == terminal.KEY_PAGE_UP {
+        p.top = p.top.saturating_sub(page)
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        p.top = std.num.min(p.top + page, last)
+    } else if code == terminal.KEY_HOME {
+        p.top = 0
+    } else if code == terminal.KEY_END {
+        p.top = last
+    } else {
+        return false
+    }
+    true
+}
+
+// --- Lines -------------------------------------------------------------------------------------
+
+priv fn Line.empty() -> Line { Line { text: "", runs: [] } }
+
+/// Appends text that is already safe to show.
+priv fn add(mut line: Line, text: str, look: Look) {
+    if text.is_empty() { return }
+    line.text.push(text)
+    let end = line.text.len()
+    let n = line.runs.len()
+    if n > 0 && line.runs[n - 1].look == look {
+        line.runs[n - 1].end = end
+    } else {
+        line.runs.push(Run { end: end, look: look })
+    }
+}
+
+priv fn append(mut line: Line, more: Line) {
+    let from: u64 = 0
+    for run in more.runs {
+        add(mut line, more.text[from..run.end], run.look)
+        from = run.end
+    }
+}
+
+priv fn trim_line(mut line: Line) {
+    let end = line.text.trim_end_view().len()
+    if end == line.text.len() { return }
+    line.text = line.text[0..end].clone()
+    let n = line.runs.len()
+    while n > 0 && (if n > 1 { line.runs[n - 2].end } else { 0 }) >= end { n -= 1 }
+    line.runs.truncate(n)
+    if n > 0 { line.runs[n - 1].end = end }
+}
+
+/// Cuts a line into rows of at most `width` columns.
+priv fn wrap(line: Line, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    let r: u64 = 0
+    // The text is clean, so the parts are exactly the text cut up, and lengths give the places.
+    for part in vein.editor.wrapped(line.text, width) {
+        let end = at + part.len()
+        let runs: Vec<Run> = []
+        while r < line.runs.len() && at < end {
+            let to = std.num.min(line.runs[r].end, end)
+            if to > at { runs.push(Run { end: part.len() - (end - to), look: line.runs[r].look }) }
+            at = to
+            if line.runs[r].end == to { r += 1 }
+        }
+        at = end
+        let row = Line { text: part.clone(), runs: runs }
+        trim_line(mut row)
+        out.push(row)
+    }
+    out
+}
+
+/// Text from the note, made safe: tabs widened, and nothing in it can control the terminal.
+priv fn clean(move text: str) -> str {
+    let wide = text.replace("\t", TAB)
+    if !terminal.has_term_hazard(wide) { return wide }
+    let out = std.bytes.Bytes.with_capacity(wide.len())
+    terminal.push_sanitized(mut out, wide, false)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// --- Before parsing ----------------------------------------------------------------------------
+
+/// Whether a line is `---`, which may have blanks after it.
+priv fn is_fence(line: view str) -> bool { line.starts_with("---") && line.trim_end_view().len() == 3 }
+
+/// Where the note starts after its YAML front matter, if it has any.
+priv fn body_start(text: str) -> u64 {
+    let at: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let start = at
+    let first = true
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let fence = is_fence(text[at..end])
+        if first && !fence { return start }
+        if !first && fence { return std.num.min(end + 1, text.len()) }
+        first = false
+        at = end + 1
+    }
+    start
+}
+
+/// Replaces each wiki link with its number between two marks, so its name is not read as Markdown.
+priv fn take_links(text: str, mut wiki: Vec<Wiki>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for link in vein.links.find_links(text) {
+        let source = text[link.start..link.end].clone()
+        let shown = if !link.label.is_empty() {
+            clean(link.label.clone())
+        } else if link.heading.is_empty() {
+            clean(link.target.clone())
+        } else {
+            clean("${link.target}#${link.heading}")
+        }
+        out.push(text[at..link.start])
+        out.push("$LINK_OPEN${wiki.len()}$LINK_CLOSE")
+        wiki.push(Wiki { shown: shown, source: clean(source) })
+        at = link.end
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Appends text from the parser with its wiki links put back: as written in code, else as links.
+priv fn add_parsed(mut line: Line, bytes: [u8], look: Look, literal: bool, wiki: [Wiki]) {
+    let text = std.text.from_utf8_lossy(bytes)
+    let at: u64 = 0
+    while at < text.len() {
+        let open = std.text.find_sub_in(text, at, text.len(), LINK_OPEN) ?? text.len()
+        add(mut line, clean(text[at..open].clone()), look)
+        if open == text.len() { return }
+        let from = open + LINK_OPEN.len()
+        let to = from
+        let n: u64 = 0
+        while to < text.len() && to - from < MAX_LINK_DIGITS && std.text.is_ascii_digit(text.byte(to)) {
+            n = n * 10 + (text.byte(to) - '0').to_u64()
+            to += 1
+        }
+        // The note can write a mark as a character reference, so it may not be one of ours.
+        if to > from && n < wiki.len && text[to..text.len()].starts_with(LINK_CLOSE) {
+            if literal {
+                add(mut line, wiki[n].source, look)
+            } else {
+                add(mut line, wiki[n].shown, Look { ink: .Link, underline: true, ..look })
+            }
+            at = to + LINK_CLOSE.len()
+        } else {
+            at = from
+        }
+    }
+}
+
+// --- Inline text -------------------------------------------------------------------------------
+
+/// The lines of one paragraph, heading or cell while it is read. Emphasis can nest, so it counts.
+priv struct Flow {
+    lines: Vec<Line>
+    base: Look
+    /// Text not added yet, as the parser may hand out one stretch in pieces.
+    waiting: Vec<u8>
+    bold: u64
+    italic: u64
+    strike: u64
+    link: u64
+    image: u64
+    /// Where the open image's description starts, and the address to show if it has none.
+    image_from: u64
+    image_dest: Vec<u8>
+}
+
+priv fn look_of(f: Flow) -> Look {
+    let ink = if f.link > 0 { Ink.Link } else if f.image > 0 { Ink.Quiet } else { f.base.ink }
+    Look {
+        ink: ink, bold: f.base.bold || f.bold > 0, italic: f.italic > 0, strike: f.strike > 0,
+        underline: f.base.underline || f.link > 0,
+    }
+}
+
+priv fn put(mut f: Flow, bytes: [u8], look: Look, literal: bool, wiki: [Wiki]) {
+    let last = f.lines.len() - 1
+    add_parsed(mut f.lines[last], bytes, look, literal, wiki)
+}
+
+priv fn flush(mut f: Flow, wiki: [Wiki]) {
+    if f.waiting.is_empty() { return }
+    let bytes = std.mem.take(mut f.waiting)
+    let look = look_of(f)
+    put(mut f, bytes, look, false, wiki)
+}
+
+priv fn step(mut f: Flow, event: md.Inline, wiki: [Wiki]) {
+    if event is .Text { text } {
+        f.waiting.push_bytes(text)
+        return
+    }
+    flush(mut f, wiki)
+    let look = look_of(f)
+    match event {
+        .Text { .. } => {},
+        .Code { text } => put(mut f, text, Look { ink: .Code, ..look }, true, wiki),
+        .Html { text } => put(mut f, text, Look { ink: .Quiet, ..look }, true, wiki),
+        .Autolink { text, .. } => put(mut f, text, Look { ink: .Link, underline: true, ..look }, true, wiki),
+        .Open { tag } => match tag {
+            .Em => f.italic += 1,
+            .Strong => f.bold += 1,
+            .Del => f.strike += 1,
+        },
+        .Close { tag } => match tag {
+            .Em => f.italic = f.italic.saturating_sub(1),
+            .Strong => f.bold = f.bold.saturating_sub(1),
+            .Del => f.strike = f.strike.saturating_sub(1),
+        },
+        .Link { .. } => f.link += 1,
+        .EndLink => f.link = f.link.saturating_sub(1),
+        .Image { dest, .. } => {
+            f.image += 1
+            let opened = look_of(f)
+            put(mut f, b"[image: ", opened, true, wiki)
+            f.image_from = f.lines[f.lines.len() - 1].text.len()
+            f.image_dest = dest.to_vec()
+        },
+        .EndImage => {
+            if f.lines[f.lines.len() - 1].text.len() == f.image_from {
+                let dest = std.mem.take(mut f.image_dest)
+                put(mut f, dest, look, true, wiki)
+            }
+            put(mut f, b"]", look, true, wiki)
+            f.image = f.image.saturating_sub(1)
+        },
+        .Break { kind } => {
+            if (kind is .Hard) && f.image == 0 { f.lines.push(Line.empty()) } else { put(mut f, b" ", look, true, wiki) }
+        },
+    }
+}
+
+priv fn read_inline(mut inlines: md.Inlines, text: [u8], cell: bool, base: Look, wiki: [Wiki]) -> Vec<Line> {
+    let f = Flow {
+        lines: [Line.empty()], base: base, waiting: [], bold: 0, italic: 0, strike: 0, link: 0, image: 0,
+        image_from: 0, image_dest: [],
+    }
+    if cell {
+        inlines.parse_cell(text) { event => step(mut f, event, wiki) }
+    } else {
+        inlines.parse(text) { event => step(mut f, event, wiki) }
+    }
+    flush(mut f, wiki)
+    f.lines
+}
+
+// --- Blocks ------------------------------------------------------------------------------------
+
+/// Something around the blocks being drawn, which takes some columns at the left of every row.
+priv struct Frame {
+    marker: str
+    cols: u64
+    ink: Ink
+    kind: FrameKind
+}
+
+/// A quote has its marker on every row, an item only on its first.
+@derive(Copy)
+priv enum FrameKind { Quote, Indent, Item { tight: bool } }
+
+priv struct Page {
+    rows: Vec<Line>
+    width: u64
+    frames: Vec<Frame>
+    /// Items from here on have not shown their marker yet.
+    fresh: u64
+    quotes: u64
+    /// Whether something was drawn that the next block must be kept apart from.
+    gap: bool
+    /// Whether the list of the item that just ended is tight.
+    tight: bool
+}
+
+/// The outermost frame shown. Deep nesting drops the outer ones, to keep half the width for text.
+priv fn first_frame(g: Page) -> (u64, u64) {
+    let i = g.frames.len()
+    let cols: u64 = 0
+    while i > 0 && cols + g.frames[i - 1].cols <= g.width / 2 {
+        i -= 1
+        cols += g.frames[i].cols
+    }
+    (i, cols)
+}
+
+/// The columns left for text.
+priv fn room(g: Page) -> u64 {
+    let (_, cols) = first_frame(g)
+    std.num.max(g.width - cols, 1)
+}
+
+priv fn push_frame(mut g: Page, marker: str, ink: Ink, kind: FrameKind) {
+    g.frames.push(Frame { marker: marker.clone(), cols: std.text.str_width(marker), ink: ink, kind: kind })
+}
+
+priv fn pop_frame(mut g: Page) {
+    if g.frames.is_empty() { return }
+    // An item without content still shows its marker.
+    if g.fresh < g.frames.len() && (g.frames[g.frames.len() - 1].kind is .Item) { emit(mut g, Line.empty()) }
+    g.frames.truncate(g.frames.len() - 1)
+    g.fresh = std.num.min(g.fresh, g.frames.len())
+}
+
+/// Adds a row, with the markers of the frames around it.
+priv fn emit(mut g: Page, line: Line) {
+    let row = Line.empty()
+    let (from, _) = first_frame(g)
+    for i in from..g.frames.len() {
+        if i >= g.fresh || !(g.frames[i].kind is .Item) {
+            add(mut row, g.frames[i].marker, Look { ink: g.frames[i].ink })
+        } else {
+            add(mut row, " ".repeat(g.frames[i].cols), Look {})
+        }
+    }
+    append(mut row, line)
+    trim_line(mut row)
+    g.rows.push(row)
+    g.fresh = g.frames.len()
+}
+
+priv fn emit_wrapped(mut g: Page, line: Line) {
+    for row in wrap(line, room(g)) { emit(mut g, row) }
+}
+
+priv fn in_tight(g: Page) -> bool {
+    let n = g.frames.len()
+    n > 0 && (g.frames[n - 1].kind is .Item { tight: true })
+}
+
+/// Starts a block: leaves a row free after the one before it, except in a tight list.
+priv fn start_block(mut g: Page, tight: bool) {
+    if g.gap && !tight { emit(mut g, Line.empty()) }
+    g.gap = false
+}
+
+/// Shows text as it is, line by line.
+priv fn emit_literal(mut g: Page, text: [u8], ink: Ink, wiki: [Wiki]) {
+    let end = if text.len > 0 && text[text.len - 1] == '\n' { text.len - 1 } else { text.len }
+    let at: u64 = 0
+    while at <= end {
+        let to = std.bytes.find_byte(text, at, end, '\n')
+        let line = Line.empty()
+        add_parsed(mut line, text[at..to], Look { ink: ink }, true, wiki)
+        emit_wrapped(mut g, line)
+        at = to + 1
+    }
+}
+
+priv fn draw_block(mut g: Page, batch: md.Batch, i: u64, mut inlines: md.Inlines, wiki: [Wiki]) {
+    let base = Look { ink: if g.quotes > 0 { .Quiet } else { .Text } }
+    let tight = in_tight(g)
+    match batch.events[i] {
+        .Quote { count } => {
+            start_block(mut g, tight)
+            for _n in 0..count { push_frame(mut g, "│ ", .Border, .Quote) }
+            g.quotes += count
+        },
+        .EndQuote { count } => {
+            for _n in 0..count { pop_frame(mut g) }
+            g.quotes = g.quotes.saturating_sub(count)
+            g.gap = true
+        },
+        .Item { kind, position, task } => {
+            let fits = g.tight
+            if position is .First { fit } {
+                fits = fit == md.Fit.Tight
+                start_block(mut g, tight)
+            } else {
+                start_block(mut g, fits)
+            }
+            let marker = if kind is .Ordered { start } { "$start. " } else if (task is .None) { "• " } else { "" }
+            match task {
+                .None => {},
+                .Unchecked => marker.push("[ ] "),
+                .Checked => marker.push("[x] "),
+            }
+            push_frame(mut g, marker, if (task is .Checked) { .Ok } else { .Accent }, .Item { tight: fits })
+        },
+        .EndItem => {
+            g.tight = tight
+            pop_frame(mut g)
+            g.gap = true
+        },
+        .EndList { count, .. } => {
+            for _n in 0..count { pop_frame(mut g) }
+            g.gap = true
+        },
+        .Heading { level, text } => {
+            start_block(mut g, tight)
+            let look = Look { ink: if level <= 2 { .Accent } else { .Title }, bold: true, underline: level == 1 }
+            for line in read_inline(mut inlines, text.slice(batch.text), false, look, wiki) { emit_wrapped(mut g, line) }
+            g.gap = true
+        },
+        .Para { text, .. } => {
+            start_block(mut g, tight)
+            for line in read_inline(mut inlines, text.slice(batch.text), false, base, wiki) { emit_wrapped(mut g, line) }
+            g.gap = true
+        },
+        .Rule => {
+            start_block(mut g, tight)
+            let line = Line.empty()
+            add(mut line, "─".repeat(room(g)), Look { ink: .Border })
+            emit(mut g, line)
+            g.gap = true
+        },
+        .Code { text, .. } => {
+            start_block(mut g, tight)
+            push_frame(mut g, "  ", .Text, .Indent)
+            emit_literal(mut g, text.slice(batch.text), .Code, wiki)
+            pop_frame(mut g)
+            g.gap = true
+        },
+        .Raw { text } => {
+            start_block(mut g, tight)
+            emit_literal(mut g, text.slice(batch.text), .Quiet, wiki)
+            g.gap = true
+        },
+        .Table { text, layout } => {
+            start_block(mut g, tight)
+            let columns = batch.columns[layout.start..layout.end]
+            draw_table(mut g, text.slice(batch.text), columns, layout.body, mut inlines, wiki, base)
+            g.gap = true
+        },
+    }
+}
+
+// --- Tables ------------------------------------------------------------------------------------
+
+priv fn read_cell(mut inlines: md.Inlines, text: [u8], look: Look, wiki: [Wiki]) -> Line {
+    let out = Line.empty()
+    for line in read_inline(mut inlines, text, true, look, wiki) { append(mut out, line) }
+    out
+}
+
+/// Fits the columns into `budget`, taking from the widest first. Every column gets at least one,
+/// so there must be room for that.
+priv fn fit_columns(widths: Vec<u64>, budget: u64) -> Vec<u64> {
+    let cap: u64 = 1
+    let used = widths.len()
+    while cap < budget {
+        let next: u64 = 0
+        for w in widths { next += std.num.min(w, cap + 1) }
+        if next > budget { break }
+        used = next
+        cap += 1
+    }
+    let left = budget - used
+    let out: Vec<u64> = []
+    for w in widths {
+        if w > cap && left > 0 {
+            out.push(cap + 1)
+            left -= 1
+        } else {
+            out.push(std.num.min(w, cap))
+        }
+    }
+    out
+}
+
+priv fn draw_table(
+    mut g: Page, text: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines, wiki: [Wiki], base: Look,
+) {
+    let n = columns.len
+    if n == 0 { return }
+    let table: Vec<Vec<Line>> = []
+    let header: Vec<Line> = []
+    for c in columns {
+        header.push(read_cell(mut inlines, c.cell.slice(text), Look { ink: .Title, bold: true }, wiki))
+    }
+    table.push(header)
+    let spans: Vec<md.Span> = []
+    let at = body
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, '\n')
+        let row = text[at..end]
+        md.split_table_row(row, mut spans)
+        let cells: Vec<Line> = []
+        for i in 0..std.num.min(spans.len(), n) { cells.push(read_cell(mut inlines, spans[i].slice(row), base, wiki)) }
+        table.push(cells)
+        at = end + 1
+    }
+
+    let border = Look { ink: .Border }
+    let width = room(g)
+    let gaps = 3 * (n - 1)
+    if gaps + n > width {
+        // Not even one letter for each column: show the rows as text.
+        for cells in table {
+            let line = Line.empty()
+            for i in 0..cells.len() {
+                if i > 0 { add(mut line, " │ ", border) }
+                append(mut line, cells[i])
+            }
+            emit_wrapped(mut g, line)
+        }
+        return
+    }
+    let widths: Vec<u64> = []
+    for _c in columns { widths.push(1) }
+    for cells in table {
+        for i in 0..cells.len() { widths[i] = std.num.max(widths[i], std.text.str_width(cells[i].text)) }
+    }
+    widths = fit_columns(widths, width - gaps)
+
+    for r in 0..table.len() {
+        let parts: Vec<Vec<Line>> = []
+        let height: u64 = 1
+        for i in 0..table[r].len() {
+            let part = wrap(table[r][i], widths[i])
+            height = std.num.max(height, part.len())
+            parts.push(part)
+        }
+        for k in 0..height {
+            let line = Line.empty()
+            for i in 0..n {
+                if i > 0 { add(mut line, " │ ", border) }
+                let filled = i < parts.len() && k < parts[i].len()
+                let cols = if filled { std.text.str_width(parts[i][k].text) } else { 0 }
+                let spare = widths[i].saturating_sub(cols)
+                let before = match columns[i].align {
+                    .None | .Left => 0,
+                    .Right => spare,
+                    .Center => spare / 2,
+                }
+                add(mut line, " ".repeat(before), Look {})
+                if filled { append(mut line, parts[i][k]) }
+                add(mut line, " ".repeat(spare - before), Look {})
+            }
+            emit(mut g, line)
+        }
+        if r == 0 {
+            let line = Line.empty()
+            for i in 0..n {
+                if i > 0 { add(mut line, "┼─", border) }
+                add(mut line, "─".repeat(widths[i]), border)
+                if i + 1 < n { add(mut line, "─", border) }
+            }
+            emit(mut g, line)
+        }
+    }
+}
+
+// --- The whole note ----------------------------------------------------------------------------
+
+priv fn render(text: str, width: u64) -> Vec<Line> {
+    let body = text[body_start(text)..text.len()].clone()
+    // Only our own marks may reach the parser.
+    if body.contains(LINK_OPEN) || body.contains(LINK_CLOSE) {
+        body = body.replace(LINK_OPEN, "\u{fffd}").replace(LINK_CLOSE, "\u{fffd}")
+    }
+    let wiki: Vec<Wiki> = []
+    let source = take_links(body, mut wiki)
+    let g = Page { rows: [], width: width, frames: [], fresh: 0, quotes: 0, gap: false, tight: false }
+    md.parse_events(source, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len { draw_block(mut g, batch, i, mut inlines, wiki) }
+    }
+    g.rows
+}
+
+// --- Drawing -----------------------------------------------------------------------------------
+
+priv fn style_of(theme: tui.Theme, look: Look) -> tui.Style {
+    let pen = match look.ink {
+        .Text => theme.text,
+        .Title => theme.title,
+        .Accent => theme.accent,
+        .Quiet => theme.quiet,
+        .Border => tui.InkPen { foreground: theme.border },
+        .Link => theme.link,
+        .Ok => theme.ok,
+        .Code => theme.warn,
+    }
+    tui.Style {
+        foreground: pen.foreground, attributes: pen.attributes, bold: look.bold, italic: look.italic,
+        strike: look.strike, underline: look.underline,
+    }
+}
+
+/// Draws the rows in view. The caller gives it a column of this size.
+pub fn Preview.draw<Msg>(mut p: Preview, mut v: tui.View<Msg>, cols: u16, rows: u16) {
+    let width = std.num.max(cols.to_u64(), 1)
+    p.height = std.num.max(rows.to_u64(), 1)
+    if width != p.width {
+        let before = if p.stale { 0 } else { p.rows.len() }
+        p.width = width
+        p.stale = true
+        layout(mut p)
+        // Rows differ between widths; the same share of them is about the same place.
+        if before > 0 { p.top = p.top * p.rows.len() / before }
+    }
+    layout(mut p)
+    p.top = std.num.min(p.top, last_top(p))
+    for i in p.top..std.num.min(p.top + p.height, p.rows.len()) {
+        if p.rows[i].text.is_empty() {
+            v.text("")
+            continue
+        }
+        let row = p.rows[i]
+        v.rich { mut v =>
+            let from: u64 = 0
+            for run in row.runs {
+                let style = style_of(v.theme, run.look)
+                v.span(row.text[from..run.end], style)
+                from = run.end
+            }
+        }
+    }
+}
