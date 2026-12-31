@@ -252,6 +252,36 @@ pub fn init(vault_root: str) -> Tracker needs { std.sys.Env, std.sys.Process } f
     }
 }
 
+// --- Who the user is ---------------------------------------------------------------------------
+
+/// Whether git would refuse to commit, or make up an address, because nobody set a name and email.
+pub fn Tracker.needs_identity(t: Tracker) -> bool needs { std.sys.Env, std.sys.Process } {
+    for who in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+        // Other failures would not be fixed by asking, and show up when committing.
+        let out: std.sys.Output = try {
+            run_git(t.root, ["-c", "user.useConfigOnly=true", "var", who.clone()], READ_LIMIT_NS)?
+        } catch { std.sys.IoError { .. } => return false }
+        if !(out.status is .Code(0)) && out.stderr.contains("Please tell me who you are") { return true }
+    }
+    false
+}
+
+/// A git setting as it applies to this repository, or "" when it is not set.
+pub fn Tracker.setting(t: Tracker, key: str) -> str needs { std.sys.Env, std.sys.Process } {
+    try { without_end(git_ok(t.root, ["config", "--get", key.clone()], READ_LIMIT_NS)?, "\n") } catch {
+        GitFailed { .. } => "",
+    }
+}
+
+/// Tells git who the user is, for this repository only.
+pub fn Tracker.set_identity(
+    t: Tracker, name: str, email: str,
+) needs { std.sys.Env, std.sys.Process } fails { GitFailed } {
+    // `--` keeps a name that starts with a dash from being read as an option.
+    let _ = git_ok(t.root, ["config", "--local", "--", "user.name", name.clone()], WRITE_LIMIT_NS)?
+    let _ = git_ok(t.root, ["config", "--local", "--", "user.email", email.clone()], WRITE_LIMIT_NS)?
+}
+
 // --- Saving ------------------------------------------------------------------------------------
 
 /// A note's path relative to the repository root.

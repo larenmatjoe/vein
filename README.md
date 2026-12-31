@@ -16,7 +16,8 @@ build/vein ~/notes
 The first build downloads Clang. [tech.md](tech.md) explains the setup, and what to do on a slow
 connection.
 
-To record versions, git needs your name and email:
+To record versions, git needs your name and email. If it has none, Vein asks when it starts and sets
+them for that notes folder only. To set them for everything you use git for:
 
 ```sh
 git config --global user.name "Your Name"

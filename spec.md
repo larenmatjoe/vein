@@ -104,6 +104,8 @@ still opens the vault, with tracking off and the status bar saying so.
 - Not shown: footnotes, callouts, maths, tags, code colours and link addresses.
 
 ### Git
+- If git has no name or email, Vein asks for both on starting, or after creating the repository. It
+  sets them for this repository only. `Esc` skips this until the next start.
 - Saving writes the file first, then commits only that file.
 - If git has not recorded what is in the file yet, because it was written outside Vein, that text
   is committed first. A save never replaces text that is not in the history.

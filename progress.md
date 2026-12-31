@@ -3,6 +3,12 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2026-12-31: Vein asks for the git name and email
+
+Without them no version was recorded, and only a message after saving said so. Vein now asks on
+starting and sets them for the notes' repository only, so other projects are not affected. 300 tests
+pass, and it was tried in the built program from an empty folder.
+
 ## 2026-12-31: Phase 5 finished: tasks, PDF export, more from git
 
 298 tests pass, and every new feature was used in the built program.

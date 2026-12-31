@@ -32,6 +32,9 @@ pub enum Modal {
     DiskChanged { next: Next }
     /// The vault is not in a git repository.
     AskInit
+    /// Git does not know who the user is. `input` holds the name, then the email.
+    AskName
+    AskEmail { name: str }
     /// Several notes have the name a link uses. They are in `picks`.
     Choose { at: At }
     /// `input` holds the new name.
@@ -114,7 +117,10 @@ pub fn App.new(move vault: vein.vault.Vault) -> App {
 pub fn App.find_git(mut a: App) needs { std.sys.Env, std.sys.Process } {
     let found = vein.history.detect(a.vault.root)
     match move found {
-        .Tracked(t) => a.tracking = .On { tracker: t }
+        .Tracked(t) => {
+            a.tracking = .On { tracker: t }
+            a.ask_identity()
+        }
         .NoRepo => a.modal = .AskInit
         .GitMissing => a.tracking = .Off { reason: "git is not installed, so changes are not tracked" }
     }
@@ -125,8 +131,46 @@ priv fn App.create_repo(mut a: App) needs { std.sys.Env, std.sys.Process } {
         let t = vein.history.init(a.vault.root)?
         a.tracking = .On { tracker: t }
         a.status = "Every save is now recorded"
+        a.ask_identity()
     } catch {
         vein.history.GitFailed { reason } => a.status = "Not tracked: $reason"
+    }
+}
+
+/// Asks for a name and email if git has none, as it records no versions without them.
+priv fn App.ask_identity(mut a: App) needs { std.sys.Env, std.sys.Process } {
+    let .On { tracker } = a.tracking else { return }
+    if !tracker.needs_identity() { return }
+    a.input.set_text(tracker.setting("user.name"))
+    a.status = ""
+    a.modal = .AskName
+}
+
+/// What is wrong with a typed name, or "". Git leaves out these signs, or cannot store them.
+priv fn name_problem(name: str) -> str {
+    if name.is_empty() { return "Type your name" }
+    if name.contains("<") || name.contains(">") { return "A name cannot have < or > in it" }
+    for i in 0..name.len() {
+        if name.byte(i) >= 128 || std.text.is_ascii_alnum(name.byte(i)) { return "" }
+    }
+    "A name needs a letter or a digit"
+}
+
+/// What is wrong with a typed email address, or "". Only catches slips, as git takes any text.
+priv fn email_problem(email: str) -> str {
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return "Type an address like ada@example.com" }
+    if email.contains(" ") || email.contains("<") || email.contains(">") { return "An address cannot have spaces, < or >" }
+    ""
+}
+
+priv fn App.set_identity(mut a: App, name: str, email: str) needs { std.sys.Env, std.sys.Process } {
+    let .On { tracker } = a.tracking else { return }
+    try {
+        tracker.set_identity(name, email)?
+        a.status = "Every save is now recorded as $name"
+    } catch {
+        vein.history.GitFailed { reason } => a.status = "Not set: $reason"
     }
 }
 
@@ -1036,6 +1080,7 @@ priv fn App.reload(mut a: App) needs { std.sys.Fs } {
 
 priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if code == terminal.KEY_ESCAPE && !(a.modal is .AskInit) {
+        if a.modal is .AskName | .AskEmail { .. } { a.status = "No versions are recorded until git has your name and email" }
         a.modal = .None
         return .Redraw
     }
@@ -1111,6 +1156,36 @@ priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action n
             }
             a.modal = .Delete { path: path }
             .None
+        }
+        .AskName => {
+            a.modal = .AskName
+            if code == terminal.KEY_ENTER {
+                let name = a.input.text().trim()
+                a.status = name_problem(name)
+                if a.status.is_empty() {
+                    let email = if a.tracking is .On { tracker } { tracker.setting("user.email") } else { "" }
+                    a.input.set_text(email)
+                    a.modal = .AskEmail { name: name }
+                }
+                return .Redraw
+            }
+            let _ = a.input.handle_key(tui.KeyEvent { code, mods, kind })
+            .Redraw
+        }
+        .AskEmail { name } => {
+            if code == terminal.KEY_ENTER {
+                let email = a.input.text().trim()
+                a.status = email_problem(email)
+                if a.status.is_empty() {
+                    a.set_identity(name, email)
+                } else {
+                    a.modal = .AskEmail { name: name }
+                }
+                return .Redraw
+            }
+            a.modal = .AskEmail { name: name }
+            let _ = a.input.handle_key(tui.KeyEvent { code, mods, kind })
+            .Redraw
         }
         .ReplacePdf => {
             if code == 'y' || code == 'Y' {
@@ -1277,7 +1352,7 @@ priv fn App.paste(mut a: App, text: str) -> tui.Action {
             a.input.paste(text)
             a.update_picks()
         }
-        .NewNote | .NameVersion | .Rename { .. } => { a.input.paste(text) }
+        .NewNote | .NameVersion | .Rename { .. } | .AskName | .AskEmail { .. } => { a.input.paste(text) }
         .None => if (a.focus is .Editor) && (a.screen is .Main) {
             a.editor.paste(text)
             a.offers.clear()
@@ -1534,6 +1609,18 @@ priv fn App.draw_modal(mut a: App, mut v: tui.View<Msg>) {
                 v.text("It cannot be brought back: changes are not tracked.", foreground: v.theme.warn.foreground)
             }
             v.text("Y delete   Esc cancel", bold: true)
+        }
+        .AskName => tui.kit.modal(mut v, "who", "What is your name?", width: width) { mut v =>
+            v.text("Git needs your name and email to record versions of your notes.", wrap: true, width: .Fill)
+            v.text_untrusted("> ${a.input.text()}▏")
+            if !a.status.is_empty() { v.text_untrusted(a.status, foreground: v.theme.warn.foreground) }
+            v.text("Enter next   Esc not now", foreground: quiet)
+        }
+        .AskEmail { name } => tui.kit.modal(mut v, "email", "What is your email?", width: width) { mut v =>
+            v.text_untrusted("For $name. Both are written into each version, and stay on this computer unless you share the repository.", wrap: true, width: .Fill)
+            v.text_untrusted("> ${a.input.text()}▏")
+            if !a.status.is_empty() { v.text_untrusted(a.status, foreground: v.theme.warn.foreground) }
+            v.text("Used for these notes only.   Enter save   Esc not now", foreground: quiet)
         }
         .ReplacePdf => tui.kit.modal(mut v, "pdf", "Replace the PDF?", width: width) { mut v =>
             v.text_untrusted("${vein.export.pdf_path(a.open)} already exists.", wrap: true, width: .Fill)

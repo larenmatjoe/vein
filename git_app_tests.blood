@@ -93,6 +93,7 @@ test "a failed commit still saves, says why, and does not quit unseen" {
         let tmp = std.r#test.TempDir.with_prefix("vein-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let a = tracked(tmp.path(), false)?
+        press(mut a, terminal.KEY_ESCAPE, 0)
         pick(mut a, "a")
         typed(mut a, "x")
         ctrl_key(mut a, 'q')
@@ -200,6 +201,7 @@ test "a note is not deleted when its text cannot be recorded" {
         let tmp = std.r#test.TempDir.with_prefix("vein-app")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let a = tracked(tmp.path(), false)?
+        press(mut a, terminal.KEY_ESCAPE, 0)
         press(mut a, terminal.KEY_DELETE, 0)
         press(mut a, 'y', 0)
         assert a.status.starts_with("Not deleted")
@@ -333,5 +335,51 @@ test "P in the preview makes a PDF of the text in the editor, and asks before re
         assert std.bytes.starts_with(std.sys.Fs.read(pdf)?, "%PDF")
         // The PDF is not recorded.
         assert git(tmp.path(), ["status", "--porcelain"])?.contains("?? a.pdf")
+    }
+}
+
+test "without a git name and email, Vein asks and sets them for this repository" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), false)?
+        assert screen(mut a).contains("What is your name?")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert screen(mut a).contains("Type your name")
+        typed(mut a, "-Ada")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert screen(mut a).contains("What is your email?")
+        typed(mut a, "ada")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert screen(mut a).contains("Type an address like")
+        typed(mut a, "@example.com")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.modal is .None
+        assert git(tmp.path(), ["config", "--local", "user.name"])? == "-Ada\n"
+        pick(mut a, "a")
+        typed(mut a, "x")
+        ctrl_key(mut a, 's')
+        assert screen(mut a).contains("as version")
+        assert git(tmp.path(), ["log", "-1", "--format=%an <%ae>"])? == "-Ada <ada@example.com>\n"
+        // It does not ask again.
+        a.find_git()
+        assert a.modal is .None
+    }
+}
+
+test "a new repository asks for the name and email, and Esc leaves git alone" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        put(std.path.join(tmp.path(), "a.md"), "one\n")?
+        let a = App.new(vein.vault.Vault.open(tmp.path())?)
+        a.find_git()
+        press(mut a, 'y', 0)
+        assert screen(mut a).contains("What is your name?")
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.status.contains("No versions are recorded")
+        assert git(tmp.path(), ["config", "--local", "--get-regexp", "^user"])? == ""
     }
 }
