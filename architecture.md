@@ -1,0 +1,98 @@
+# Vein: Architecture
+
+## Shape
+
+The core knows nothing about the screen. The terminal app is one front end over it; a
+desktop window can be a second one later.
+
+```
+              main            arguments, wiring, terminal setup
+                │
+              app             state, messages, update, draw   (TUI only)
+                │
+   ┌────────┬───┴────┬──────────┐
+ vault    links    search    history     core: no UI
+   │                             │
+ files                     git package (read)
+                           git program (write)
+```
+
+## Modules
+
+| Module | Responsibility | Touches |
+|---|---|---|
+| `vein.main` | Parse arguments, provide real services, start the app | everything |
+| `vein.app` | App state, `Msg` type, update function, drawing | `tui` |
+| `vein.vault` | List, read, write, create and rename notes; detect outside changes | filesystem |
+| `vein.links` | Find `[[links]]` in text, resolve them, keep the backlink index | nothing (pure) |
+| `vein.search` | Fuzzy file names, full-text search | `fuzzy` |
+| `vein.history` | Commit a note, list its versions, read an old version, diff | `git`, `diff`, process |
+
+`links` takes text and returns data, so it can be tested without files.
+
+## Main data
+
+```
+Note      path, title
+Vault     root folder, list of notes
+LinkIndex note -> outgoing links;  note -> notes linking to it
+Buffer    path, editor text, text as last read from disk, unsaved flag
+Version   commit id, time, message
+Screen    Main | OpenNote | Search | History | Confirm
+```
+
+## App loop
+
+`tui` uses a state, message, update cycle:
+
+1. A key press or finished job becomes a `Msg`.
+2. `update` changes the state and may touch the core.
+3. `draw` renders the state. It never reads files or runs git.
+
+## Saving a note
+
+```
+Ctrl+S
+  1. Re-read the file; if it differs from what we loaded, ask the user
+  2. Write atomically, so a crash cannot leave half a note
+  3. Mark the buffer saved, update the link index
+  4. If tracking is on:  git add -- PATH
+                         git commit -m MESSAGE --only -- PATH
+  5. Show the result in the status bar
+```
+
+Step 4 can fail without undoing steps 1 to 3. `--only` keeps other staged work out of the
+commit. Arguments are passed as a list, never through a shell, so unusual file names are safe.
+Each git call has a timeout, and git is told not to prompt, because a prompt would corrupt
+the screen.
+
+## Reading history
+
+1. Walk commits from `HEAD` with Blood's `git` package.
+2. Look up the note's blob in each commit's tree, and compare it with the parent's.
+3. Keep commits where it changed. Load a limited number at a time.
+4. Produce line changes with the `diff` package.
+
+Following a note across renames is not in the first version.
+
+## Backlinks
+
+Built at startup by reading every note once, then updated for each saved note. It lives in
+memory only, so there is no cache file to go stale. If a large vault makes startup slow, we
+measure first and then consider a cache.
+
+## Errors
+
+- Core functions declare their failures; the app turns them into status bar messages.
+- The terminal must be restored on every exit path.
+- Text from notes is drawn with `tui`'s untrusted-text functions, so escape codes in a file
+  cannot control the terminal.
+
+## Testing
+
+| Level | How |
+|---|---|
+| Links, search | Plain unit tests |
+| Vault | In-memory filesystem (`std.sys.MemFs`) |
+| History | Real `git` in a temporary folder |
+| Screens | `tui.TestApp`: send keys, check the text on screen |

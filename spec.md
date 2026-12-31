@@ -1,0 +1,85 @@
+# Vein: Spec
+
+What the app does, from the user's side. How it is built is in
+[architecture.md](architecture.md).
+
+## Starting
+
+```
+vein [FOLDER]      open FOLDER as the vault (default: current folder)
+```
+
+If the folder is not in a git repository, Vein asks whether to create one. Answering no
+still opens the vault, with tracking off and the status bar saying so.
+
+## Main screen
+
+```
+┌ Notes ───────────┬ ideas/blood.md ● ────────────────────────────┐
+│ ▾ ideas          │ # Blood                                       │
+│     blood.md     │                                               │
+│     editor.md    │ A systems language. See [[editor]] for the    │
+│ ▸ journal        │ first project.                                │
+│   readme.md      │                                               │
+│                  ├ Backlinks (2) ───────────────────────────────┤
+│                  │ readme.md        "started learning [[blood]]" │
+│                  │ ideas/editor.md  "written in [[blood]]"       │
+├──────────────────┴───────────────────────────────────────────────┤
+│ main · last saved 2 min ago          ^S save  ^P open  ^G history │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+`●` means unsaved changes.
+
+## History screen
+
+```
+┌ History: ideas/blood.md ─┬ Changes in this version ──────────────┐
+│ > today 14:02   Update   │   # Blood                              │
+│   today 11:40   Update   │ - A language.                          │
+│   30 Dec 20:13  Create   │ + A systems language. See [[editor]]   │
+│                          │ + for the first project.               │
+├──────────────────────────┴───────────────────────────────────────┤
+│ Enter view full version    R restore    Esc back                  │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+## Keys
+
+| Key | Action | Phase |
+|---|---|---|
+| `Ctrl+S` | Save, and commit | 1, 2 |
+| `Ctrl+N` | New note | 1 |
+| `Ctrl+P` | Open note by fuzzy name | 1 |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo | 1 |
+| `Tab` | Move between panes (in the editor, inserts spaces; `Esc` leaves it) | 1 |
+| `Ctrl+Q` | Quit; asks if there are unsaved changes | 1 |
+| `Ctrl+G` | History of the current note | 2 |
+| `Ctrl+O` | Follow the link under the cursor | 3 |
+| `Ctrl+F` | Search the text of all notes | 3 |
+| `Ctrl+E` | Toggle Markdown preview | 3 |
+
+## Rules
+
+### Notes
+- A note is any `.md` file in the vault. Hidden files and folders, including `.git`, are skipped.
+- Files are saved exactly as typed; Vein never reformats a note.
+- If a file changed on disk since it was opened, saving asks first: overwrite, reload or cancel.
+- A file that is not valid UTF-8 is listed but not opened for editing.
+
+### Links
+- `[[name]]` matches a note by file name without `.md`, ignoring case.
+- `[[folder/name]]` matches by path. `[[name|text]]` shows `text`.
+- `[[name#heading]]` opens the note at that heading.
+- If several notes share a name, Vein lets you pick.
+- Following a link to a missing note offers to create it.
+- Links inside code blocks and inline code are ignored.
+
+### Git
+- Saving writes the file first, then commits only that file.
+- Saving an unchanged note creates no commit.
+- Anything else staged or modified in the repository is left alone.
+- If the commit fails, the note is still saved and the status bar shows the reason.
+- Restoring puts the old text into the editor as an unsaved change. Saving it adds a new
+  commit; history is never rewritten.
+- Vein never pushes, pulls, resets, or switches branches.

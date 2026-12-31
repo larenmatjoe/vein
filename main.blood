@@ -1,0 +1,2 @@
+namespace vein
+pub fn main() {}
