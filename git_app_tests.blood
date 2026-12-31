@@ -206,3 +206,29 @@ test "a note is not deleted when its text cannot be recorded" {
         assert disk(std.path.join(tmp.path(), "a.md"))? == "one\n"
     }
 }
+
+test "a version can be named, and line dates shown, from the history" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), true)?
+        pick(mut a, "a")
+        typed(mut a, "x")
+        ctrl_key(mut a, 's')
+        ctrl_key(mut a, 'g')
+        press(mut a, 'n', 0)
+        assert screen(mut a).contains("Name this version")
+        typed(mut a, "sent to Ada")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert screen(mut a).contains("★ sent to Ada")
+        assert git(tmp.path(), ["tag", "--list", "--format=%(contents:subject)"])? == "sent to Ada\n"
+        press(mut a, 'l', 0)
+        let dates = screen(mut a)
+        assert dates.contains("Line dates: a.md") && dates.contains("just now")
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.screen is .History
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.screen is .Main
+    }
+}

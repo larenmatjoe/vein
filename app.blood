@@ -10,7 +10,7 @@ pub enum Focus { Tree, Editor, Backlinks }
 
 /// What fills the window.
 @derive(Copy, Eq)
-pub enum Screen { Main, Preview, History, Search, Help }
+pub enum Screen { Main, Preview, History, LineDates, Search, Help }
 
 /// Where to put the cursor in a note.
 @derive(Eq)
@@ -39,6 +39,8 @@ pub enum Modal {
     Delete { path: str }
     /// Choose a tag to search for.
     Tags
+    /// `input` holds the name for the version selected in the history.
+    NameVersion
     /// A link names a note that does not exist.
     MakeNote { name: str }
 }
@@ -62,6 +64,7 @@ pub struct App {
     pub tracking: Tracking
     pub screen: Screen
     pub timeline: vein.timeline.Timeline
+    pub line_dates: vein.linedates.LineDates
     pub finder: vein.finder.Finder
     pub preview: vein.preview.Preview
     priv closed: Set<str>
@@ -93,6 +96,7 @@ pub fn App.new(move vault: vein.vault.Vault) -> App {
         vault: vault, focus: .Tree, modal: .None, open: "", loaded: "",
         editor: vein.editor.Editor.new(""), status: status, closed: Set.new(), rows: [], selected: 0,
         tracking: .Off { reason: "changes are not tracked" }, timeline: vein.timeline.Timeline.empty(),
+        line_dates: vein.linedates.LineDates.empty(),
         screen: .Main, finder: vein.finder.Finder.empty(), preview: vein.preview.Preview.empty(), tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
         links: vein.links.LinkIndex.new(), backlinks: [], backlink: 0,
         offers: [], offered: 0, tags: [], tag_counts: Map.new(),
@@ -338,7 +342,33 @@ priv fn App.show_history(mut a: App) needs { std.sys.Clock, std.sys.Env, std.sys
     }
 }
 
-priv fn App.timeline_key(mut a: App, code: u32) -> tui.Action needs { std.sys.Fs } {
+/// Shows when each line of the open note was last changed.
+priv fn App.show_line_dates(mut a: App, t: vein.history.Tracker) needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    try {
+        a.line_dates = vein.linedates.LineDates.open(t, a.open, now)?
+        a.screen = .LineDates
+        a.status = if a.is_unsaved() { "Unsaved changes are not shown" } else { "" }
+    } catch {
+        vein.history.GitFailed { reason } => a.status = "No line dates: $reason"
+    }
+}
+
+/// Gives the selected version the typed name, or takes its name away when nothing is typed.
+priv fn App.name_version(mut a: App) needs { std.sys.Env, std.sys.Process } {
+    let .On { tracker } = a.tracking else { return }
+    let name = a.input.text().trim()
+    try {
+        a.timeline.set_name(tracker, name)?
+        a.status = if name.is_empty() { "The version has no name now" } else { "Named this version" }
+    } catch {
+        vein.history.GitFailed { reason } => a.status = "Not named: $reason"
+    }
+}
+
+priv fn App.timeline_key(
+    mut a: App, code: u32,
+) -> tui.Action needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if code == terminal.KEY_ESCAPE {
         a.screen = .Main
         return .Redraw
@@ -347,6 +377,16 @@ priv fn App.timeline_key(mut a: App, code: u32) -> tui.Action needs { std.sys.Fs
     let t = tracker.clone()
     if code == 'r' || code == 'R' {
         a.restore(t)
+        return .Redraw
+    }
+    if code == 'l' || code == 'L' {
+        a.show_line_dates(t)
+        return .Redraw
+    }
+    if (code == 'n' || code == 'N') && !a.timeline.versions.is_empty() {
+        a.input.set_text(a.timeline.name())
+        a.status = ""
+        a.modal = .NameVersion
         return .Redraw
     }
     a.timeline.key(t, code)
@@ -857,6 +897,15 @@ priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action n
             a.modal = .Delete { path: path }
             .None
         }
+        .NameVersion => {
+            if code == terminal.KEY_ENTER {
+                a.name_version()
+                return .Redraw
+            }
+            a.modal = .NameVersion
+            let _ = a.input.handle_key(tui.KeyEvent { code, mods, kind })
+            .Redraw
+        }
         .MakeNote { name } => {
             if code == 'y' || code == 'Y' || code == terminal.KEY_ENTER { return a.create(name) }
             a.modal = .MakeNote { name: name }
@@ -900,6 +949,15 @@ pub fn App.event(
         return .Redraw
     }
     if a.screen is .History { return a.timeline_key(code) }
+    if a.screen is .LineDates {
+        if code == terminal.KEY_ESCAPE {
+            a.screen = .History
+            a.status = ""
+        } else {
+            a.line_dates.key(code)
+        }
+        return .Redraw
+    }
     if a.screen is .Search { return a.finder_key(code, mods, kind) }
     if code == terminal.KEY_F1 {
         a.screen = .Help
@@ -985,7 +1043,7 @@ priv fn App.paste(mut a: App, text: str) -> tui.Action {
             a.input.paste(text)
             a.update_picks()
         }
-        .NewNote | .Rename { .. } => { a.input.paste(text) }
+        .NewNote | .NameVersion | .Rename { .. } => { a.input.paste(text) }
         .None => if (a.focus is .Editor) && (a.screen is .Main) {
             a.editor.paste(text)
             a.offers.clear()
@@ -1054,7 +1112,20 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             a.timeline.draw(mut v, cols, rows)
             v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
                 v.text_untrusted(a.status, width: .Fill)
-                v.text("↑↓ version  Space scroll  Enter whole text  R restore  Esc back", foreground: quiet)
+                v.text("Enter whole text  R restore  N name  L line dates  Esc back", foreground: quiet)
+            }
+            a.draw_modal(mut v)
+        }
+        return
+    }
+    if a.screen is .LineDates {
+        v.col(tui.Box.fill()) { mut v =>
+            v.text_untrusted("Line dates: ${a.open}", bold: true)
+            let cols = v.cols
+            a.line_dates.draw(mut v, cols, rows)
+            v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+                v.text_untrusted(a.status, width: .Fill)
+                v.text("↑↓ Space scroll  Esc back", foreground: quiet)
             }
         }
         return
@@ -1200,6 +1271,10 @@ priv fn App.draw_modal(mut a: App, mut v: tui.View<Msg>) {
                 v.text("It cannot be brought back: changes are not tracked.", foreground: v.theme.warn.foreground)
             }
             v.text("Y delete   Esc cancel", bold: true)
+        }
+        .NameVersion => tui.kit.modal(mut v, "name", "Name this version", width: width) { mut v =>
+            v.text_untrusted("> ${a.input.text()}▏")
+            v.text("Empty takes the name away.   Enter keep   Esc cancel", foreground: quiet)
         }
         .MakeNote { name } => tui.kit.modal(mut v, "make", "Make this note?", width: width) { mut v =>
             v.text_untrusted("There is no note called \"$name\" yet.", wrap: true, width: .Fill)
