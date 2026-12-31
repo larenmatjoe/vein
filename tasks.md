@@ -55,7 +55,6 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 - [x] 4.5 Link autocomplete after `[[`
 - [x] 4.6 Help screen and README
 
-## Phase 5: Desktop window
+## Phase 5: To be chosen
 
-- [ ] 5.1 Get Blood's `ui` checklist example running on NixOS
-- [ ] 5.2 Decide whether to go ahead, and write its own plan
+The desktop window was dropped. Options are in [research.md](research.md).
