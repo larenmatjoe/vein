@@ -1,0 +1,398 @@
+/// The note editor: text, cursor, undo, and rows wrapped to the screen width.
+/// Touches no files. Rows are worked out again only when the text or the width changes.
+namespace vein.editor
+
+priv const TAB: str = "    "
+priv const TAB_COLS: u64 = 4
+priv const MAX_UNDO: u64 = 1000
+
+/// One screen row, as byte offsets. Holds the spaces it was wrapped at, but not the newline.
+@derive(Copy)
+priv struct Row { start: u64, end: u64 }
+
+/// `removed` was replaced by `inserted` at `at`; the cursor was at `caret` before.
+priv struct Change { at: u64, removed: str, inserted: str, caret: u64 }
+
+pub struct Editor {
+    priv text: str
+    priv caret: u64
+    priv undo: Vec<Change>
+    priv redo: Vec<Change>
+    /// Whether the next typed letter may join the last undo step.
+    priv joins: bool
+    priv rows: Vec<Row>
+    priv stale: bool
+    priv width: u64
+    priv height: u64
+    priv top: u64
+    /// The column to keep while moving up and down through shorter rows.
+    priv goal: Option<u64>
+}
+
+pub fn Editor.new(move text: str) -> Editor {
+    Editor {
+        text: text, caret: 0, undo: [], redo: [], joins: false, rows: [], stale: true,
+        width: 80, height: 24, top: 0, goal: .None,
+    }
+}
+
+pub fn Editor.text(e: Editor) -> view str from { e } { e.text }
+pub fn Editor.caret(e: Editor) -> u64 { e.caret }
+
+/// Moves the cursor to a byte offset, or to the nearest character start before it.
+pub fn Editor.go_to(mut e: Editor, offset: u64) {
+    e.caret = e.text.floor_char_boundary(std.num.min(offset, e.text.len()))
+    e.goal = .None
+    e.joins = false
+}
+
+// --- Changing text -----------------------------------------------------------------------------
+
+priv fn splice(mut e: Editor, at: u64, removed_len: u64, inserted: str) {
+    let next = e.text[0..at].clone()
+    next.push(inserted)
+    next.push(e.text[at + removed_len..e.text.len()])
+    e.text = next
+    e.stale = true
+    e.goal = .None
+}
+
+/// Replaces a range as one undo step. A run of typed letters, or of deletions, is one step.
+priv fn replace(mut e: Editor, from: u64, to: u64, inserted: str) {
+    if from == to && inserted.is_empty() { return }
+    let removed = e.text[from..to].clone()
+    let joined = false
+    if e.joins && e.undo.len() > 0 {
+        let last = e.undo.len() - 1
+        let at = e.undo[last].at
+        let typed = e.undo[last].inserted.len()
+        if removed.is_empty() && typed > 0 && e.undo[last].removed.is_empty() && at + typed == from {
+            e.undo[last].inserted.push(inserted)
+            joined = true
+        } else if inserted.is_empty() && typed == 0 && to == at {
+            let all = removed.clone()
+            all.push(e.undo[last].removed)
+            e.undo[last].removed = all
+            e.undo[last].at = from
+            joined = true
+        }
+    }
+    if !joined {
+        if e.undo.len() == MAX_UNDO { let _ = e.undo.remove(0) catch { std.NotFound { .. } => return } }
+        e.undo.push(Change { at: from, removed: removed, inserted: inserted.clone(), caret: e.caret })
+    }
+    e.redo.clear()
+    splice(mut e, from, to - from, inserted)
+    e.caret = from + inserted.len()
+}
+
+/// Inserts text at the cursor as its own undo step.
+pub fn Editor.insert(mut e: Editor, text: str) {
+    e.joins = false
+    let at = e.caret
+    replace(mut e, at, at, text)
+    e.joins = false
+}
+
+/// Replaces the whole text as one step that can be undone.
+pub fn Editor.replace_all(mut e: Editor, text: str) {
+    e.joins = false
+    let end = e.text.len()
+    replace(mut e, 0, end, text)
+    e.joins = false
+    e.caret = 0
+}
+
+priv fn type_text(mut e: Editor, text: str) {
+    let at = e.caret
+    replace(mut e, at, at, text)
+    // A step ends after each word, so undo goes back a word at a time.
+    e.joins = text != " " && text != "\n" && text != TAB
+}
+
+priv fn delete(mut e: Editor, from: u64, to: u64) {
+    if from == to { return }
+    replace(mut e, from, to, "")
+    e.joins = true
+}
+
+pub fn Editor.undo(mut e: Editor) {
+    e.joins = false
+    let c: Change = try { e.undo.pop()? } catch { std.NotFound { .. } => return }
+    splice(mut e, c.at, c.inserted.len(), c.removed)
+    e.caret = c.caret
+    e.redo.push(c)
+}
+
+pub fn Editor.redo(mut e: Editor) {
+    e.joins = false
+    let c: Change = try { e.redo.pop()? } catch { std.NotFound { .. } => return }
+    splice(mut e, c.at, c.removed.len(), c.inserted)
+    e.caret = c.at + c.inserted.len()
+    e.undo.push(c)
+}
+
+// --- Rows --------------------------------------------------------------------------------------
+
+/// Where the character at `at` ends and how many columns it takes.
+priv fn step(text: str, at: u64) -> (u64, u64) {
+    let b = text.byte(at)
+    if b == '\t' { return (at + 1, TAB_COLS) }
+    // An ASCII character followed by another cannot be part of a longer one.
+    if b >= 32 && b < 127 && (at + 1 == text.len() || text.byte(at + 1) < 128) { return (at + 1, 1) }
+    let end = std.text.next_grapheme(text, at)
+    // Control characters are not shown.
+    if b < 32 || b == 127 { return (end, 0) }
+    (end, std.text.str_width_range(text, at, end))
+}
+
+priv fn wrap(text: str, width: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let cols: u64 = 0
+    // Just after the last space in this row, or 0 when it has none.
+    let gap: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            rows.push(Row { start: start, end: at })
+            at += 1
+            start = at
+            cols = 0
+            gap = 0
+            continue
+        }
+        let (end, w) = step(text, at)
+        let space = text.byte(at) == ' ' || text.byte(at) == '\t'
+        // Spaces may hang over the edge, so a wrapped row never starts with one.
+        if cols + w > width && !space && at > start {
+            let cut = if gap > start { gap } else { at }
+            rows.push(Row { start: start, end: cut })
+            start = cut
+            at = cut
+            cols = 0
+            gap = 0
+            continue
+        }
+        cols += w
+        at = end
+        if space { gap = end }
+    }
+    rows.push(Row { start: start, end: text.len() })
+    rows
+}
+
+priv fn layout(mut e: Editor) {
+    if !e.stale { return }
+    e.rows = wrap(e.text, e.width)
+    e.stale = false
+}
+
+/// The row holding the cursor: the last one that starts at or before it.
+priv fn caret_row(e: Editor) -> u64 {
+    let low: u64 = 0
+    let high = e.rows.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if e.rows[mid].start <= e.caret { low = mid } else { high = mid }
+    }
+    low
+}
+
+priv fn columns(text: str, from: u64, to: u64) -> u64 {
+    let cols: u64 = 0
+    let at = from
+    while at < to {
+        let (end, w) = step(text, at)
+        cols += w
+        at = end
+    }
+    cols
+}
+
+/// The last place the cursor can be in a row. The end of a wrapped row is the start of the next.
+priv fn row_end(e: Editor, i: u64) -> u64 {
+    let r = e.rows[i]
+    let wrapped = i + 1 < e.rows.len() && e.rows[i + 1].start == r.end
+    if wrapped && r.end > r.start { std.text.prev_grapheme(e.text, r.end) } else { r.end }
+}
+
+priv fn move_rows(mut e: Editor, down: bool, count: u64) {
+    layout(mut e)
+    let row = caret_row(e)
+    let last = e.rows.len() - 1
+    let to = if down { std.num.min(row + count, last) } else if row > count { row - count } else { 0 }
+    let want = e.goal ?? columns(e.text, e.rows[row].start, e.caret)
+    if to == row {
+        // Already at the top or bottom: go to the very start or end.
+        e.caret = if down { e.text.len() } else { 0 }
+        return
+    }
+    let at = e.rows[to].start
+    let end = row_end(e, to)
+    let cols: u64 = 0
+    while at < end {
+        let (next, w) = step(e.text, at)
+        if cols + w > want { break }
+        cols += w
+        at = next
+    }
+    e.caret = std.num.min(at, end)
+    e.goal = .Some(want)
+}
+
+// --- Moving by word ----------------------------------------------------------------------------
+
+priv fn is_word(b: u8) -> bool {
+    b >= 128 || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn word_before(text: str, from: u64) -> u64 {
+    let at = from
+    while at > 0 && !is_word(text.byte(at - 1)) { at -= 1 }
+    while at > 0 && is_word(text.byte(at - 1)) { at -= 1 }
+    at
+}
+
+priv fn word_after(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && !is_word(text.byte(at)) { at += 1 }
+    while at < text.len() && is_word(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn left_of(e: Editor, word: bool) -> u64 {
+    if e.caret == 0 { 0 } else if word { word_before(e.text, e.caret) } else { std.text.prev_grapheme(e.text, e.caret) }
+}
+
+priv fn right_of(e: Editor, word: bool) -> u64 {
+    if e.caret == e.text.len() { e.caret } else if word { word_after(e.text, e.caret) } else { std.text.next_grapheme(e.text, e.caret) }
+}
+
+// --- Keys --------------------------------------------------------------------------------------
+
+/// Handles an editing or movement key. Returns false for a key the editor does not use.
+pub fn Editor.key(mut e: Editor, code: u32, mods: u8) -> bool {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    let word = ctrl || alt
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        move_rows(mut e, code == terminal.KEY_DOWN, 1)
+        e.joins = false
+        return true
+    }
+    if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        let page = std.num.max(e.height, 2) - 1
+        move_rows(mut e, code == terminal.KEY_PAGE_DOWN, page)
+        e.joins = false
+        return true
+    }
+    let to: Option<u64> = if code == terminal.KEY_LEFT {
+        .Some(left_of(e, word))
+    } else if code == terminal.KEY_RIGHT {
+        .Some(right_of(e, word))
+    } else if code == terminal.KEY_HOME {
+        layout(mut e)
+        .Some(if ctrl { 0 } else { e.rows[caret_row(e)].start })
+    } else if code == terminal.KEY_END {
+        layout(mut e)
+        .Some(if ctrl { e.text.len() } else { row_end(e, caret_row(e)) })
+    } else {
+        .None
+    }
+    if to is .Some(offset) {
+        e.go_to(offset)
+        return true
+    }
+    if code == terminal.KEY_BACKSPACE {
+        let from = left_of(e, word)
+        let at = e.caret
+        delete(mut e, from, at)
+        return true
+    }
+    if code == terminal.KEY_DELETE {
+        let end = right_of(e, word)
+        let at = e.caret
+        e.joins = false
+        delete(mut e, at, end)
+        e.joins = false
+        return true
+    }
+    if code == terminal.KEY_ENTER || code == '\n' {
+        type_text(mut e, "\n")
+        return true
+    }
+    if code == terminal.KEY_TAB && mods == 0 {
+        type_text(mut e, TAB)
+        return true
+    }
+    if ctrl && !alt {
+        if code == 'z' || code == 'Z' {
+            if (mods & terminal.MOD_SHIFT) != 0 { e.redo() } else { e.undo() }
+            return true
+        }
+        if code == 'y' {
+            e.redo()
+            return true
+        }
+        return false
+    }
+    if (mods & ~terminal.MOD_SHIFT) == 0 && is_typed(code) {
+        type_text(mut e, std.text.from_scalar(code))
+        return true
+    }
+    false
+}
+
+/// Whether a key code is a character, not a control code or a named key.
+priv fn is_typed(code: u32) -> bool {
+    code >= 32 && !(code >= 127 && code < 160) && !(code >= 0xD800 && code < 0xF900) && code < 0x110000
+}
+
+/// Inserts pasted text: line ends become "\n" and control codes are dropped.
+pub fn Editor.paste(mut e: Editor, raw: str) {
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    e.insert(if terminal.has_term_hazard(text) { terminal.sanitize(text) } else { text })
+}
+
+// --- Drawing -----------------------------------------------------------------------------------
+
+/// Part of the text as shown: tabs widened, and nothing in it can control the terminal.
+priv fn shown(text: str, from: u64, to: u64) -> str {
+    let wide = text[from..to].clone().replace("\t", TAB)
+    if terminal.has_term_hazard(wide) { terminal.sanitize(wide) } else { wide }
+}
+
+/// Draws the rows around the cursor. The last column is kept free for a cursor after a full row.
+pub fn Editor.draw<Msg>(mut e: Editor, mut v: tui.View<Msg>, cols: u16, rows: u16, active: bool) {
+    let width = std.num.max(cols.to_u64(), 2) - 1
+    if width != e.width {
+        e.width = width
+        e.stale = true
+    }
+    e.height = std.num.max(rows.to_u64(), 1)
+    layout(mut e)
+    let row = caret_row(e)
+    if row < e.top { e.top = row }
+    if row >= e.top + e.height { e.top = row + 1 - e.height }
+    let most = if e.rows.len() > e.height { e.rows.len() - e.height } else { 0 }
+    e.top = std.num.min(e.top, most)
+    let end = std.num.min(e.top + e.height, e.rows.len())
+    for i in e.top..end {
+        let r = e.rows[i]
+        if i != row || !active {
+            v.text(shown(e.text, r.start, r.end))
+            continue
+        }
+        let before = shown(e.text, r.start, e.caret)
+        let next = if e.caret < r.end { std.text.next_grapheme(e.text, e.caret) } else { e.caret }
+        let under = shown(e.text, e.caret, next)
+        if under.is_empty() { under = " " }
+        let after = shown(e.text, next, r.end)
+        v.rich { mut v =>
+            v.span(before)
+            v.span(under, reverse: true)
+            v.span(after)
+        }
+    }
+}

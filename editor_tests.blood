@@ -1,0 +1,164 @@
+namespace vein.editor
+
+fn typed(mut e: Editor, text: str) {
+    for c: u32 in text.chars() { e.key(if c == '\n' { terminal.KEY_ENTER } else { c }, 0) }
+}
+
+fn screen(mut e: Editor, cols: u16, rows: u16) -> tui.TestApp<u8> {
+    let app = tui.TestApp.new<u8>(cols, rows)
+    app.draw { mut v => v.col(tui.Box.fill()) { mut v => e.draw(mut v, cols, rows, true) } }
+    app
+}
+
+fn row(app: tui.TestApp<u8>, i: u64) -> str { app.row(i).trim_end() }
+
+test "typing, enter, backspace and delete" {
+    let e = Editor.new("")
+    typed(mut e, "ab\ncd")
+    assert e.text() == "ab\ncd"
+    e.key(terminal.KEY_BACKSPACE, 0)
+    e.key(terminal.KEY_HOME, 0)
+    e.key(terminal.KEY_DELETE, 0)
+    assert e.text() == "ab\n"
+    e.key(terminal.KEY_BACKSPACE, 0)
+    assert e.text() == "ab"
+}
+
+test "whole characters are moved over and deleted" {
+    let e = Editor.new("aé中😀e\u{301}")
+    e.key(terminal.KEY_END, terminal.MOD_CTRL)
+    for _i in 0..4u64 { e.key(terminal.KEY_BACKSPACE, 0) }
+    assert e.text() == "a"
+}
+
+test "undo goes back a word at a time and redo returns" {
+    let e = Editor.new("")
+    typed(mut e, "one two")
+    e.key('z', terminal.MOD_CTRL)
+    assert e.text() == "one "
+    e.key('z', terminal.MOD_CTRL)
+    assert e.text() == ""
+    e.key('z', terminal.MOD_CTRL)
+    e.key('y', terminal.MOD_CTRL)
+    e.key('y', terminal.MOD_CTRL)
+    assert e.text() == "one two"
+    assert e.caret() == 7
+}
+
+test "undo restores a run of deletions" {
+    let e = Editor.new("hello world")
+    e.key(terminal.KEY_END, 0)
+    for _i in 0..5u64 { e.key(terminal.KEY_BACKSPACE, 0) }
+    assert e.text() == "hello "
+    e.key('z', terminal.MOD_CTRL)
+    assert e.text() == "hello world"
+    assert e.caret() == 11
+}
+
+test "every edit can be undone, whatever the keys" (seed: u64) {
+    let start = "one two\n\nthree é中 four\tfive"
+    let e = Editor.new(start.clone())
+    let keys: [u32; 11] = [
+        'a', ' ', terminal.KEY_ENTER, terminal.KEY_BACKSPACE, terminal.KEY_DELETE, terminal.KEY_LEFT,
+        terminal.KEY_RIGHT, terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_END, terminal.KEY_TAB,
+    ]
+    let n = seed * 7919 + 17
+    for _i in 0..300u64 {
+        n = (n * 1103515245 + 12345) % 2147483648
+        e.key(keys[(n / 65536) % 11], 0)
+        assert e.text().is_char_boundary(e.caret())
+    }
+    let end = e.text().to_owned()
+    for _i in 0..300u64 { e.undo() }
+    assert e.text() == start
+    for _i in 0..300u64 { e.redo() }
+    assert e.text() == end
+}
+
+test "long lines wrap between words" {
+    let e = Editor.new("the quick brown fox\njumps")
+    let app = screen(mut e, 11, 6)
+    assert row(app, 0) == "the quick"
+    assert row(app, 1) == "brown fox"
+    assert row(app, 2) == "jumps"
+}
+
+test "a word longer than the screen is cut, wide characters are kept whole" {
+    let e = Editor.new("abcdefghijkl")
+    let app = screen(mut e, 6, 4)
+    assert row(app, 0) == "abcde"
+    assert row(app, 1) == "fghij"
+    let wide = Editor.new("中中中")
+    let app2 = screen(mut wide, 6, 4)
+    assert row(app2, 0) == "中中"
+    assert row(app2, 1) == "中"
+}
+
+test "up and down move by screen row and keep the column" {
+    let e = Editor.new("abcdef\nx\nabcdef")
+    e.go_to(4)
+    e.key(terminal.KEY_DOWN, 0)
+    assert e.caret() == 8
+    e.key(terminal.KEY_DOWN, 0)
+    assert e.caret() == 13
+    e.key(terminal.KEY_UP, 0)
+    e.key(terminal.KEY_UP, 0)
+    assert e.caret() == 4
+    e.key(terminal.KEY_UP, 0)
+    assert e.caret() == 0
+}
+
+test "home and end stay inside a wrapped row" {
+    let e = Editor.new("the quick brown fox")
+    let _app = screen(mut e, 11, 6)
+    e.key(terminal.KEY_DOWN, 0)
+    assert e.caret() == 10
+    e.key(terminal.KEY_END, 0)
+    assert e.caret() == 19
+    e.key(terminal.KEY_UP, 0)
+    e.key(terminal.KEY_END, 0)
+    e.key(terminal.KEY_HOME, 0)
+    assert e.caret() == 0
+}
+
+test "word movement and word delete" {
+    let e = Editor.new("one, two")
+    e.key(terminal.KEY_RIGHT, terminal.MOD_CTRL)
+    assert e.caret() == 3
+    e.key(terminal.KEY_RIGHT, terminal.MOD_CTRL)
+    assert e.caret() == 8
+    e.key(terminal.KEY_BACKSPACE, terminal.MOD_CTRL)
+    assert e.text() == "one, "
+}
+
+test "pasted text keeps its lines and loses control codes" {
+    let e = Editor.new("")
+    e.paste("a\r\nb\u{1b}[31mc")
+    assert e.text() == "a\nbc"
+    e.undo()
+    assert e.text() == ""
+}
+
+test "escape codes in a note are not drawn" {
+    let e = Editor.new("safe\u{1b}[2J\u{7} text")
+    let app = screen(mut e, 40, 3)
+    assert app.contains("safe text")
+}
+
+test "the view follows the cursor in a long note" {
+    let text = ""
+    for i in 0..5000u64 { text.push("line $i with some ordinary words, long enough to need wrapping\n") }
+    let e = Editor.new(text)
+    e.key(terminal.KEY_END, terminal.MOD_CTRL)
+    let start = std.perf.now_ns()
+    for _i in 0..20u64 {
+        typed(mut e, "z")
+        let _ = screen(mut e, 40, 10)
+    }
+    dbg((std.perf.now_ns() - start) / 20 / 1000)
+    let app = screen(mut e, 40, 10)
+    assert app.contains("zzzzz")
+    assert app.contains("line 4999")
+    e.key(terminal.KEY_HOME, terminal.MOD_CTRL)
+    assert screen(mut e, 40, 10).contains("line 0")
+}
