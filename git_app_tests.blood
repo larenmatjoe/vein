@@ -145,3 +145,64 @@ test "without a repository Vein asks, and no is respected" {
         assert a.tracking is .On { .. }
     }
 }
+
+test "a rename is one commit with its links, and keeps the note's history" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), true)?
+        put(std.path.join(tmp.path(), "see.md"), "see [[a]]\n")?
+        a.vault.refresh()?
+        a.index_links()
+        pick(mut a, "a")
+        typed(mut a, "x")
+        ctrl_key(mut a, 's')
+        ctrl_key(mut a, 'r')
+        typed(mut a, "bc")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.open == "abc.md"
+        assert log(tmp.path())?.starts_with("Rename a.md to abc.md\nCreate see.md\nUpdate a.md\nCreate a.md")
+        assert git(tmp.path(), ["show", "HEAD:see.md"])? == "see [[abc]]\n"
+        assert git(tmp.path(), ["status", "--short"])? == ""
+        ctrl_key(mut a, 'g')
+        press(mut a, terminal.KEY_END, 0)
+        press(mut a, 'r', 0)
+        assert a.editor.text() == "one\n"
+    }
+}
+
+test "a deleted note comes back by making it again and restoring" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Never saved by Vein, so its text is not in git yet.
+        let a = tracked(tmp.path(), true)?
+        press(mut a, terminal.KEY_DELETE, 0)
+        assert screen(mut a).contains("stays in the history")
+        press(mut a, 'y', 0)
+        assert log(tmp.path())? == "Delete a.md\nCreate a.md\n"
+        ctrl_key(mut a, 'n')
+        typed(mut a, "a")
+        press(mut a, terminal.KEY_ENTER, 0)
+        ctrl_key(mut a, 'g')
+        press(mut a, terminal.KEY_DOWN, 0)
+        press(mut a, 'r', 0)
+        ctrl_key(mut a, 's')
+        assert disk(std.path.join(tmp.path(), "a.md"))? == "one\n"
+    }
+}
+
+test "a note is not deleted when its text cannot be recorded" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), false)?
+        press(mut a, terminal.KEY_DELETE, 0)
+        press(mut a, 'y', 0)
+        assert a.status.starts_with("Not deleted")
+        assert disk(std.path.join(tmp.path(), "a.md"))? == "one\n"
+    }
+}

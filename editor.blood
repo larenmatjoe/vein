@@ -22,6 +22,8 @@ pub struct Editor {
     priv joins: bool
     priv rows: Vec<Row>
     priv stale: bool
+    /// Counts changes to the text.
+    priv edits: u64
     priv width: u64
     priv height: u64
     priv top: u64
@@ -31,7 +33,7 @@ pub struct Editor {
 
 pub fn Editor.new(move text: str) -> Editor {
     Editor {
-        text: text, caret: 0, undo: [], redo: [], joins: false, rows: [], stale: true,
+        text: text, caret: 0, undo: [], redo: [], joins: false, rows: [], stale: true, edits: 0,
         width: 80, height: 24, top: 0, goal: .None,
     }
 }
@@ -54,6 +56,7 @@ priv fn splice(mut e: Editor, at: u64, removed_len: u64, inserted: str) {
     next.push(e.text[at + removed_len..e.text.len()])
     e.text = next
     e.stale = true
+    e.edits += 1
     e.goal = .None
 }
 
@@ -91,6 +94,17 @@ pub fn Editor.insert(mut e: Editor, text: str) {
     e.joins = false
     let at = e.caret
     replace(mut e, at, at, text)
+    e.joins = false
+}
+
+/// Goes up with every change to the text.
+pub fn Editor.edits(e: Editor) -> u64 { e.edits }
+
+/// Replaces the text between `from` and the cursor, as one undo step.
+pub fn Editor.complete(mut e: Editor, from: u64, text: str) {
+    e.joins = false
+    let at = e.caret
+    replace(mut e, from, at, text)
     e.joins = false
 }
 

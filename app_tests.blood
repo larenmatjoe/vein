@@ -349,3 +349,129 @@ test "the preview shows unsaved text, keeps line breaks, and cannot be typed int
         assert a.screen is .Main && a.open == "home/todo.md"
     }
 }
+
+// --- Phase 4 ---
+
+test "typing a link offers notes, and accepting one finishes the link" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        pick(mut a, "home")
+        typed(mut a, "[[blo")
+        assert screen(mut a).contains("Link to") && screen(mut a).contains("blood.md")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.editor.text() == "[[blood]]home\n"
+        assert a.editor.caret() == 9
+        ctrl_key(mut a, 'z')
+        assert a.editor.text() == "[[blohome\n"
+        // Two notes are called todo, so the link needs the whole path.
+        a.editor.replace_all("")
+        typed(mut a, "[[worktodo")
+        press(mut a, terminal.KEY_TAB, 0)
+        assert a.editor.text() == "[[work/todo]]"
+        // Escape closes the offers but stays in the note, and Enter is then a new line.
+        typed(mut a, " [[bl")
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.focus is .Editor
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.editor.text() == "[[work/todo]] [[bl\n"
+        // Moving through a finished link offers nothing.
+        a.editor.go_to(4)
+        press(mut a, terminal.KEY_RIGHT, 0)
+        assert !screen(mut a).contains("Link to")
+    }
+}
+
+test "renaming changes links in other notes and in the open one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        pick(mut a, "blood")
+        ctrl_key(mut a, 'r')
+        ctrl_key(mut a, 'u')
+        typed(mut a, "lang/rust")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.open == "lang/rust.md"
+        assert !std.sys.Fs.exists("/v/blood.md")?
+        assert disk("/v/start.md")? == "go [[rust#Use]] or [[todo]] or [[new/idea]] or [[#End]]\n\n# End\n"
+        assert screen(mut a).contains("links changed in 1 note")
+        assert a.backlinks.len() == 1
+        // The open note is start now; renaming it changes both notes that link to it.
+        pick(mut a, "start")
+        ctrl_key(mut a, 'r')
+        typed(mut a, "2")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert disk("/v/lang/rust.md")?.contains("[[start2]]")
+        assert disk("/v/work/todo.md")? == "also [[start2|the start]]\n"
+    }
+}
+
+test "renaming needs saved text and a free, linkable name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        pick(mut a, "blood")
+        for name in ["start", "a#b", "../x"] {
+            ctrl_key(mut a, 'r')
+            ctrl_key(mut a, 'u')
+            typed(mut a, name)
+            press(mut a, terminal.KEY_ENTER, 0)
+            assert a.modal is .Rename { .. }
+            assert !a.status.is_empty()
+            press(mut a, terminal.KEY_ESCAPE, 0)
+        }
+        assert disk("/v/start.md")?.contains("[[blood#Use]]")
+        typed(mut a, "x")
+        ctrl_key(mut a, 'r')
+        assert a.modal is .None && a.status.contains("Save your changes")
+        assert a.vault.notes.contains("blood.md")
+    }
+}
+
+test "deleting asks first, and closes the note" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "readme")
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        press(mut a, terminal.KEY_DELETE, 0)
+        assert screen(mut a).contains("cannot be brought back")
+        press(mut a, terminal.KEY_ENTER, 0)
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert std.sys.Fs.exists("/v/readme.md")?
+        press(mut a, terminal.KEY_DELETE, 0)
+        press(mut a, 'y', 0)
+        assert !std.sys.Fs.exists("/v/readme.md")?
+        assert a.open == "" && !screen(mut a).contains("readme  ")
+        ctrl_key(mut a, 's')
+        assert !std.sys.Fs.exists("/v/readme.md")?
+    }
+}
+
+test "tags are counted and searched" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        put("/v/a.md", "about #cats and #dogs\n")?
+        put("/v/b.md", "more #cats\n")?
+        let a = App.new(vein.vault.Vault.open("/v")?)
+        ctrl_key(mut a, 't')
+        assert screen(mut a).contains("#cats  2") && screen(mut a).contains("#dogs  1")
+        typed(mut a, "do")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.screen is .Search
+        assert screen(mut a).contains("a.md:1") && !screen(mut a).contains("b.md")
+    }
+}
+
+test "today's note is made once, and help opens and closes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        ctrl_key(mut a, 'd')
+        let today = a.open.clone()
+        assert today.starts_with("journal/") && today.len() == "journal/2026-12-31.md".len()
+        typed(mut a, "hi")
+        ctrl_key(mut a, 's')
+        pick(mut a, "readme")
+        ctrl_key(mut a, 'd')
+        assert a.open == today && a.editor.text() == "hi"
+        press(mut a, terminal.KEY_F1, 0)
+        assert screen(mut a).contains("Vein keys")
+        press(mut a, 'x', 0)
+        assert a.screen is .Main && a.editor.text() == "hi"
+    }
+}
