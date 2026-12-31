@@ -1,0 +1,554 @@
+/// Tests for `vein.activity`, with real git in temporary folders, cut off from the user's own git
+/// settings. Every commit has a fixed time.
+namespace vein.activity
+
+enum Msg { Noop }
+
+/// 31 December 2026, 12:00 UTC.
+const NOW: i64 = 1_798_718_400
+
+priv fn quiet_git() -> std.sys.EnvPatch fails { std.Malformed } {
+    let patch = std.sys.EnvPatch.new()
+    patch = patch.set("GIT_CONFIG_GLOBAL", "/dev/null")?
+    patch = patch.set("GIT_CONFIG_NOSYSTEM", "1")?
+    for name in [
+        "EMAIL", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+        "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE",
+    ] {
+        patch = patch.unset(name)
+    }
+    patch
+}
+
+priv fn git_in(
+    dir: str, words: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    vein.history.git_ok(dir, words, vein.history.WRITE_LIMIT_NS)?
+}
+
+/// Creates a repository with a made-up identity of its own, and tracks `folder` inside it.
+priv fn new_tracker(
+    root: str, folder: str,
+) -> vein.history.Tracker needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vein.history.GitFailed, std.sys.IoError } {
+    let vault = std.path.join(root, folder)
+    std.sys.Fs.make_dir_all(vault)?
+    let _ = git_in(root, ["init", "--quiet", "-b", "main"])?
+    let _ = git_in(root, ["config", "user.name", "Test Person"])?
+    let _ = git_in(root, ["config", "user.email", "test@example.com"])?
+    let found = vein.history.detect(vault)
+    match move found {
+        .Tracked(t) => t,
+        .NoRepo | .GitMissing => fail vein.history.GitFailed { reason: "the test repository was not detected" },
+    }
+}
+
+/// Writes a file, given relative to the repository.
+priv fn put(t: vein.history.Tracker, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(t.root, file)
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? t.root.clone())?
+    std.sys.write_text(full, text)?
+}
+
+priv fn remove(t: vein.history.Tracker, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(std.path.join(t.root, file))?
+}
+
+priv fn move_file(t: vein.history.Tracker, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(t.root, to)
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? t.root.clone())?
+    std.sys.Fs.rename(std.path.join(t.root, from), full)?
+}
+
+/// Commits everything as it is on disk, outside Vein, at a fixed time. Returns the commit id.
+priv fn commit_at(
+    t: vein.history.Tracker, time: i64,
+) -> str needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed, std.sys.IoError } {
+    let _ = git_in(t.root, ["add", "--all"])?
+    let cmd = std.sys.command("env")
+    for word in ["GIT_COMMITTER_DATE=@$time +0000", "git", "-C", t.root.clone(), "commit", "--quiet", "-m", "Outside"] {
+        std.sys.arg(mut cmd, word)
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { fail vein.history.GitFailed { reason: out.stderr } }
+    git_in(t.root, ["rev-parse", "HEAD"])?.trim()
+}
+
+priv fn on_disk(t: vein.history.Tracker) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    vein.vault.Vault.open(std.path.join(t.root, t.prefix))?.notes
+}
+
+/// The changes as "created a.md|renamed a.md > b.md".
+priv fn summary(changes: Vec<Change>) -> str {
+    let out: Vec<str> = []
+    for change in changes {
+        let what = if change.what is .Missing { "missing" } else { verb(change.what) }
+        out.push(if change.what is .Renamed { "$what ${change.old_path} > ${change.path}" } else { "$what ${change.path}" })
+    }
+    std.text.join(out, "|")
+}
+
+priv fn deleted_now(
+    t: vein.history.Tracker,
+) -> Vec<Change> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vein.history.GitFailed, std.sys.IoError } {
+    deleted(t, on_disk(t)?)?
+}
+
+// --- Recent changes ----------------------------------------------------------------------------
+
+test "recent changes list every note, newest first, with what happened" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "a.md", "one\ntwo\nthree\n")?
+        put(t, "picture.txt", "not a note\n")?
+        put(t, ".trash/old.md", "hidden\n")?
+        let first = commit_at(t, 1000)?
+        put(t, "a.md", "one\ntwo\nthree\nfour\n")?
+        commit_at(t, 2000)?
+        move_file(t, "a.md", "ideas/b.md")?
+        commit_at(t, 3000)?
+        remove(t, "ideas/b.md")?
+        let last = commit_at(t, 4000)?
+        let all = recent(t, 100)?
+        assert summary(all) == "deleted ideas/b.md|renamed a.md > ideas/b.md|updated a.md|created a.md"
+        assert all[0].id == last && all[0].time == 4000
+        assert all[3].id == first && all[3].time == 1000
+        assert summary(recent(t, 2)?) == "deleted ideas/b.md|renamed a.md > ideas/b.md"
+    }
+}
+
+test "a repository without commits has no activity" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "a.md", "one\n")?
+        assert recent(t, 100)?.is_empty()
+        assert deleted_now(t)?.is_empty()
+        assert on_this_day(t, NOW, 0)?.is_empty()
+    }
+}
+
+test "unusual names are read exactly, and hidden ones are left out" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let names = [" two  spaces .md", "commit 1 2.md", "line\nfeed\t.md", "é中 \"q\".md"]
+        for name in names { put(t, name, "text of $name\n")? }
+        put(t, ".hidden.md", "x\n")?
+        put(t, "a/.b/c.md", "y\n")?
+        commit_at(t, 1000)?
+        let found = [change.path.clone() for change in recent(t, 100)?]
+        found.sort()
+        assert found == names
+        for name in names { remove(t, name)? }
+        commit_at(t, 2000)?
+        let gone = deleted_now(t)?
+        assert gone.len() == 4
+        for change in gone { assert t.text_at(change.text_id, change.path)? == "text of ${change.path}\n" }
+    }
+}
+
+test "the user's git settings do not change what is found" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        for setting in [
+            "log.follow=true", "log.showRoot=false", "log.showSignature=true", "diff.renames=false",
+            "diff.renameLimit=1", "color.ui=always", "log.date=iso",
+        ] {
+            let parts = std.text.split_once(setting, "=")?
+            let _ = git_in(t.root, ["config", parts.before, parts.after])?
+        }
+        put(t, "a.md", "one\n")?
+        commit_at(t, 1000)?
+        move_file(t, "a.md", "b.md")?
+        commit_at(t, 2000)?
+        assert summary(recent(t, 100)?) == "renamed a.md > b.md|created a.md"
+        assert summary(deleted_now(t)?) == ""
+    }
+}
+
+// --- A vault in a subfolder --------------------------------------------------------------------
+
+test "a vault in a subfolder shows only its own notes" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // A pattern for git unless it is taken literally. It would match "my nx" too.
+        let t = new_tracker(tmp.path(), "my n[xy]*")?
+        put(t, "readme.md", "outside\n")?
+        put(t, "my nx/other.md", "outside too\n")?
+        put(t, "my n[xy]*/in.md", "inside\n")?
+        put(t, "my n[xy]*/deep/er.md", "deeper\n")?
+        let year_ago = commit_at(t, NOW - 365 * DAY)?
+        assert summary(recent(t, 100)?) == "created deep/er.md|created in.md"
+        assert summary(on_this_day(t, NOW, 0)?) == "created deep/er.md|created in.md"
+        remove(t, "readme.md")?
+        remove(t, "my nx/other.md")?
+        remove(t, "my n[xy]*/in.md")?
+        assert summary(deleted_now(t)?) == "missing in.md"
+        commit_at(t, NOW)?
+        let gone = deleted_now(t)?
+        assert summary(gone) == "deleted in.md"
+        assert gone[0].text_id == year_ago
+        assert t.text_at(gone[0].text_id, gone[0].path)? == "inside\n"
+    }
+}
+
+test "a vault that git has no files of yet is empty, not an error" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "notes")?
+        put(t, "readme.md", "outside\n")?
+        commit_at(t, NOW - 365 * DAY)?
+        assert recent(t, 100)?.is_empty()
+        assert deleted_now(t)?.is_empty()
+        assert on_this_day(t, NOW, 0)?.is_empty()
+    }
+}
+
+// --- Deleted notes -----------------------------------------------------------------------------
+
+test "deleted notes come newest first, with their last text" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "a.md", "first\n")?
+        put(t, "b.md", "other words\n")?
+        put(t, "keep.md", "kept\n")?
+        commit_at(t, 1000)?
+        put(t, "a.md", "last\n")?
+        commit_at(t, 2000)?
+        remove(t, "a.md")?
+        let third = commit_at(t, 3000)?
+        remove(t, "b.md")?
+        commit_at(t, 4000)?
+        let gone = deleted_now(t)?
+        assert summary(gone) == "deleted b.md|deleted a.md"
+        assert gone[1].id == third && gone[1].time == 3000
+        assert t.text_at(gone[1].text_id, "a.md")? == "last\n"
+    }
+}
+
+test "a renamed note is not deleted, until its new name is" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        // The name was used and deleted before, by another note.
+        put(t, "a.md", "an older note\n")?
+        commit_at(t, 1000)?
+        remove(t, "a.md")?
+        commit_at(t, 2000)?
+        put(t, "a.md", "one\ntwo\nthree\n")?
+        commit_at(t, 3000)?
+        move_file(t, "a.md", "b.md")?
+        put(t, "b.md", "one\ntwo\nthree\nfour\n")?
+        commit_at(t, 4000)?
+        assert summary(deleted_now(t)?) == ""
+        remove(t, "b.md")?
+        commit_at(t, 5000)?
+        let gone = deleted_now(t)?
+        assert summary(gone) == "deleted b.md"
+        assert t.text_at(gone[0].text_id, "b.md")? == "one\ntwo\nthree\nfour\n"
+    }
+}
+
+test "a note that moved out of sight counts as deleted" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "a.md", "one\n")?
+        commit_at(t, 1000)?
+        move_file(t, "a.md", ".trash/a.md")?
+        commit_at(t, 2000)?
+        let gone = deleted_now(t)?
+        assert summary(gone) == "deleted a.md"
+        assert t.text_at(gone[0].text_id, "a.md")? == "one\n"
+        move_file(t, ".trash/a.md", "a.md")?
+        commit_at(t, 3000)?
+        assert summary(deleted_now(t)?) == ""
+        assert summary(recent(t, 100)?) == "created a.md|deleted a.md|created a.md"
+    }
+}
+
+test "a path deleted twice is listed once, and not while it exists" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "a.md", "first life\n")?
+        commit_at(t, 1000)?
+        remove(t, "a.md")?
+        commit_at(t, 2000)?
+        // Present, though git does not know it yet.
+        put(t, "a.md", "second life\n")?
+        assert summary(deleted_now(t)?) == ""
+        commit_at(t, 3000)?
+        assert summary(deleted_now(t)?) == ""
+        remove(t, "a.md")?
+        commit_at(t, 4000)?
+        let gone = deleted_now(t)?
+        assert summary(gone) == "deleted a.md"
+        assert gone[0].time == 4000
+        assert t.text_at(gone[0].text_id, "a.md")? == "second life\n"
+    }
+}
+
+test "a file removed without a commit is missing, unless it was only moved" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "a.md", "one\n")?
+        put(t, "b.md", "two\n")?
+        put(t, "same.md", "one\n")?
+        let id = commit_at(t, 1000)?
+        remove(t, "a.md")?
+        move_file(t, "b.md", "moved.md")?
+        let gone = deleted_now(t)?
+        assert summary(gone) == "missing a.md"
+        assert gone[0].id == id && gone[0].time == 1000
+        assert t.text_at(gone[0].text_id, "a.md")? == "one\n"
+    }
+}
+
+test "notes deleted on a merged branch, or by the merge itself, are found" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "both.md", "everywhere\n")?
+        commit_at(t, 1000)?
+        let _ = git_in(t.root, ["checkout", "--quiet", "-b", "side"])?
+        put(t, "side.md", "only on the side\n")?
+        commit_at(t, 2000)?
+        remove(t, "side.md")?
+        commit_at(t, 3000)?
+        let _ = git_in(t.root, ["checkout", "--quiet", "main"])?
+        put(t, "main.md", "on main\n")?
+        commit_at(t, 4000)?
+        let _ = git_in(t.root, ["merge", "--quiet", "--no-commit", "--no-ff", "side"])?
+        remove(t, "both.md")?
+        put(t, "new.md", "made while merging\n")?
+        commit_at(t, 5000)?
+        assert summary(recent(t, 2)?) == "deleted both.md|created new.md"
+        let gone = deleted_now(t)?
+        assert summary(gone) == "deleted both.md|deleted side.md"
+        assert t.text_at(gone[0].text_id, "both.md")? == "everywhere\n"
+        assert t.text_at(gone[1].text_id, "side.md")? == "only on the side\n"
+    }
+}
+
+// --- On this day -------------------------------------------------------------------------------
+
+test "this day in earlier years, one entry per note per year" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        // 2024 was a leap year, but 31 December 2024 is still 730 days before NOW.
+        let two_years = NOW - 730 * DAY
+        put(t, "a.md", "one\ntwo\nthree\n")?
+        commit_at(t, two_years - DAY)?
+        put(t, "a.md", "one\ntwo\nthree\nfour\n")?
+        commit_at(t, two_years)?
+        put(t, "b.md", "b\n")?
+        commit_at(t, two_years + 60)?
+        put(t, "a.md", "one\ntwo\nthree\nfour\nfive\n")?
+        let newest = commit_at(t, two_years + 120)?
+        put(t, "a.md", "one\ntwo\nthree\nfour\nfive\nsix\n")?
+        commit_at(t, NOW - 365 * DAY)?
+        move_file(t, "a.md", "c.md")?
+        commit_at(t, NOW - 365 * DAY + 60)?
+        put(t, "b.md", "today\n")?
+        commit_at(t, NOW)?
+        let found = on_this_day(t, NOW, 0)?
+        assert summary(found) == "renamed a.md > c.md|updated a.md|created b.md"
+        assert found[1].id == newest
+    }
+}
+
+test "this day follows the local time zone" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        // 23:30 UTC on 30 December 2025, and on 31 December.
+        let late = NOW - 366 * DAY + 41400
+        put(t, "eve.md", "x\n")?
+        commit_at(t, late)?
+        put(t, "night.md", "y\n")?
+        commit_at(t, late + DAY)?
+        assert summary(on_this_day(t, NOW, 0)?) == "created night.md"
+        assert summary(on_this_day(t, NOW, 3600)?) == "created eve.md"
+        assert summary(on_this_day(t, NOW, -3600)?) == "created night.md"
+    }
+}
+
+// --- The screen --------------------------------------------------------------------------------
+
+fn screen(mut a: Activity, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw { mut v => a.draw(mut v, cols, rows) }
+    app
+}
+
+test "the screen shows the three views, and what can be done with each entry" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "ideas/a.md", "one\ntwo\n")?
+        commit_at(t, NOW - 365 * DAY)?
+        put(t, "gone.md", "last words\n")?
+        let with_text = commit_at(t, NOW - 7200)?
+        remove(t, "gone.md")?
+        commit_at(t, NOW - 3600)?
+        put(t, "ideas/a.md", "one\n2\n")?
+        commit_at(t, NOW - 120)?
+
+        let a = Activity.open(t, on_disk(t)?, NOW, 0)
+        let app = screen(mut a, 100, 10)
+        assert app.row(0).contains("1 Recent") && app.row(0).contains("2 Deleted") && app.row(0).contains("3 On this day")
+        assert app.row(1).contains("2 min ago   updated  a.md (ideas)") && app.row(1).contains("ideas/a.md")
+        assert app.row(2).contains("1 h ago     deleted  gone.md")
+        assert app.contains("- two") && app.contains("+ 2")
+        assert a.choice() == Option.Some(Choice.Open("ideas/a.md"))
+
+        // A change to a note that is gone can bring it back too.
+        a.key(t, terminal.KEY_DOWN)
+        assert screen(mut a, 100, 10).contains("- last words")
+        assert a.choice() == Option.Some(Choice.Restore { path: "gone.md", id: with_text.clone() })
+
+        a.key(t, terminal.KEY_TAB)
+        let list = screen(mut a, 100, 10)
+        assert list.row(1).contains("1 h ago     gone.md") && list.contains("  last words")
+        assert a.choice() == Option.Some(Choice.Restore { path: "gone.md", id: with_text })
+
+        a.key(t, '3')
+        assert screen(mut a, 100, 10).row(1).contains("2025        created  a.md (ideas)")
+        assert a.choice() == Option.Some(Choice.Open("ideas/a.md"))
+
+        // Going round keeps the place in each view.
+        a.key(t, terminal.KEY_TAB)
+        assert a.view == RECENT && a.lists[RECENT].selected == 1
+    }
+}
+
+test "views are read only when they are first shown" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let a = Activity.open(t, [], NOW, 0)
+        assert a.lists[RECENT].loaded && !a.lists[DELETED].loaded && !a.lists[THIS_DAY].loaded
+        assert screen(mut a, 80, 6).contains("No changes yet")
+        assert a.choice() is .None
+        a.key(t, '2')
+        assert a.lists[DELETED].loaded && !a.lists[THIS_DAY].loaded
+        assert screen(mut a, 80, 6).contains("No deleted notes")
+        a.key(t, '3')
+        assert screen(mut a, 80, 6).contains("Nothing from this day")
+        for code in [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_HOME, terminal.KEY_END, terminal.KEY_PAGE_DOWN] {
+            a.key(t, code)
+        }
+        assert a.choice() is .None
+    }
+}
+
+test "a failing git is explained on the screen, and tried again" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        put(t, "a.md", "one\n")?
+        commit_at(t, 1000)?
+        move_file(t, ".git", "git-away")?
+        let a = Activity.open(t, ["a.md"], NOW, 0)
+        assert screen(mut a, 80, 6).contains("cannot be read")
+        assert a.choice() is .None
+        move_file(t, "git-away", ".git")?
+        a.key(t, '1')
+        assert screen(mut a, 80, 6).contains("a.md")
+    }
+}
+
+/// A screen that lists made-up changes, `n100.md` and on, with a long preview.
+priv fn made_up(count: u64) -> Activity {
+    let a = Activity.empty()
+    a.now = NOW
+    for i in 0..count {
+        let path = "n${i + 100}.md"
+        a.lists[RECENT].changes.push(Change {
+            what: .Created, path: path.clone(), old_path: path, id: "", time: NOW, text_id: "",
+        })
+        a.lines.push(vein.history.DiffLine { kind: .Same, text: "line $i" })
+    }
+    a.lists[RECENT].loaded = true
+    a
+}
+
+test "the list and the preview scroll" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.SystemProcess } {
+        let t = vein.history.Tracker { root: "/none", prefix: "" }
+        let a = made_up(50)
+        let _ = screen(mut a, 80, 11)
+        a.key(t, terminal.KEY_PAGE_DOWN)
+        let app = screen(mut a, 80, 11)
+        assert app.contains("line 8") && !app.contains("line 7")
+        for _i in 0..20u64 { a.key(t, terminal.KEY_PAGE_DOWN) }
+        assert screen(mut a, 80, 11).row(10).contains("line 49")
+        a.key(t, terminal.KEY_PAGE_UP)
+        assert !screen(mut a, 80, 11).contains("line 49")
+        a.key(t, terminal.KEY_END)
+        assert screen(mut a, 80, 11).row(10).contains("n149.md")
+        a.key(t, terminal.KEY_UP)
+        assert screen(mut a, 80, 11).row(1).contains("n140.md")
+        a.key(t, terminal.KEY_HOME)
+        assert screen(mut a, 80, 11).row(1).contains("n100.md")
+    }
+}
+
+test "any size can be drawn, and names cannot control the terminal" {
+    let a = made_up(30)
+    a.lists[RECENT].changes[0].path = "evil\x1b[2J\nname.md"
+    a.lines[0].text = "bad\x1b]0;x\x07 中文 text"
+    let whole = screen(mut a, 80, 8)
+    assert whole.row(1).contains("name.md") && whole.row(2).contains("n101.md")
+    for cols in [1u16, 2, 5, 20, 41, 200] {
+        for rows in [1u16, 2, 3, 40] {
+            for view in 0..3u64 {
+                a.view = view
+                let _ = screen(mut a, cols, rows)
+            }
+        }
+    }
+    a.view = RECENT
+    assert screen(mut a, 20, 3).row(0).contains("Recent")
+}
