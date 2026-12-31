@@ -34,21 +34,28 @@ the box on NixOS. Two files handle this:
 ./dev blood build vein.main -o vein # build the program
 ```
 
-Neither has been tested yet. The same approach did work for `hello` and `wordfreq`.
+Both work. The built program also runs outside the environment, because it links to Nix's own glibc.
 
-## Unknowns to settle in phase 0
+### Slow connections
 
-These come from reading signatures and guides, not from running code.
+`blood pkg lock` clones Blood's whole repository and gives up after 120 seconds. If that
+happens, make a small partial clone of the v0.0.28 tag holding the packages we use and every
+`package.blood`, and set `BLOOD_PKG_OFFICIAL_REPO` to its path. The lock file still records the
+official address and commit.
 
-- [ ] Does the built program run outside the Nix environment, or only inside it?
-- [ ] Is `tui`'s multi-line input good enough for long notes (scrolling, wrapping, speed)?
-- [ ] Can the TUI run `git` without disturbing the screen?
-- [ ] Which capabilities (`.Fs`, `.Process`, `.Tty` and so on) does each package need?
-- [ ] Does the `git` package read repositories created by the installed git version?
-- [ ] Can `md.to_ansi` output be shown inside a `tui` pane, or must we convert it?
+## Phase 0 answers
 
-If the multi-line input falls short, the fallback is our own editor widget over
-`ui.doc.Document`, which already provides text, edits and undo.
+| Question | Answer |
+|---|---|
+| Does the program run outside the Nix environment? | Yes |
+| Is `tui`'s multi-line input good enough? | Mostly. About 0.5 ms per key with 5,000 lines in a debug build. It must be told its size to follow the cursor, and it does not wrap long lines |
+| Can the TUI run `git` without disturbing the screen? | Yes |
+| Which capabilities are needed? | Recorded in `package.blood` |
+| Does the `git` package read repositories made by git 2.56.1? | Yes, tested with real repositories |
+| Can `md.to_ansi` be shown inside a `tui` pane? | Not tested; needed for 3.7 |
+
+For line wrapping, the likely answer is our own editor widget over `ui.doc.Document`, which
+already provides text, edits and undo.
 
 ## Where to look things up
 

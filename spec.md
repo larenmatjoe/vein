@@ -65,12 +65,14 @@ still opens the vault, with tracking off and the status bar saying so.
 - A note is any `.md` file in the vault. Hidden files and folders, including `.git`, are skipped.
 - Files are saved exactly as typed; Vein never reformats a note.
 - If a file changed on disk since it was opened, saving asks first: overwrite, reload or cancel.
+- A note that is a symbolic link can be read, but saving it is refused with a message.
+- Saving keeps the file's permissions.
 - A file that is not valid UTF-8 is listed but not opened for editing.
 
 ### Links
 - `[[name]]` matches a note by file name without `.md`, ignoring case.
 - `[[folder/name]]` matches by path. `[[name|text]]` shows `text`.
-- `[[name#heading]]` opens the note at that heading.
+- `[[name#heading]]` opens the note at that heading. `[[#heading]]` stays in the same note.
 - If several notes share a name, Vein lets you pick.
 - Following a link to a missing note offers to create it.
 - Links inside code blocks and inline code are ignored.
