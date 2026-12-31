@@ -340,8 +340,8 @@ priv fn App.timeline_key(mut a: App, code: u32) -> tui.Action needs { std.sys.Fs
 /// Puts the selected version into the editor as an unsaved change.
 priv fn App.restore(mut a: App, t: vein.history.Tracker) needs { std.sys.Fs } {
     if a.timeline.versions.is_empty() { return }
-    let id = a.timeline.versions[a.timeline.selected].id.clone()
-    let text: str = try { t.text_at(id, a.open)? } catch {
+    let version = a.timeline.versions[a.timeline.selected].clone()
+    let text: str = try { t.text_at(version.id, version.path)? } catch {
         vein.history.GitFailed { reason } => {
             a.status = "Not restored: $reason"
             return

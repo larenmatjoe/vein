@@ -47,6 +47,10 @@ pub struct Version {
     pub time: i64
     /// The first line of the commit message.
     pub message: str
+    /// The note's path in this commit, and in the one before it. They differ from today's path
+    /// before a rename, and from each other in the commit that renamed it.
+    pub path: str
+    pub old_path: str
 }
 
 @derive(Copy, Eq, Show)
@@ -291,6 +295,21 @@ pub fn Tracker.commit_note(
     .Done(head.trim())
 }
 
+/// Commits the listed notes as they are on disk, including ones that are gone, and nothing else.
+/// Every one of them must be known to git: call `commit_note` on each before changing it.
+pub fn Tracker.commit_change(
+    t: Tracker, paths: Vec<str>, message: str,
+) needs { std.sys.Env, std.sys.Process } fails { GitFailed } {
+    let specs: Vec<str> = []
+    for path in paths { specs.push(":(top,literal)${t.in_repo(path)}") }
+    let add: Vec<str> = ["add", "--all", "--"]
+    for spec in specs { add.push(spec.clone()) }
+    let _ = git_ok(t.root, add, WRITE_LIMIT_NS)?
+    let commit: Vec<str> = ["commit", "--quiet", "--only", "-m", std.text.escape_term_hazards(message), "--"]
+    for spec in specs { commit.push(spec.clone()) }
+    let _ = git_ok(t.root, commit, WRITE_LIMIT_NS)?
+}
+
 // --- Reading -----------------------------------------------------------------------------------
 
 /// Why the repository could not be read.
@@ -362,6 +381,35 @@ priv fn Seen.changed(
     true
 }
 
+/// Where a note that is new in this commit was before, if the commit renamed it: the deleted note
+/// with the same text, or else the only deleted note when only one was added.
+priv fn renamed_from(
+    mut store: git.object.Store, entry: git.rev.Entry, note: str,
+) -> Option<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if entry.commit.parents.len() != 1 || store.is_shallow(entry.oid) { return .None }
+    let .Some(mine) = note_blob(mut store, entry.commit.tree, note)? else { return .None }
+    let old_tree = store.read_commit(entry.commit.parents[0])?.tree
+    if note_blob(mut store, old_tree, note)? is .Some(_) { return .None }
+    let changes = git.diff.diff_trees(mut store, .Some(old_tree), .Some(entry.commit.tree), git.diff.TreeDiffOptions.default())?
+    let gone: Vec<str> = []
+    let added: u64 = 0
+    for change in changes {
+        if !change.path.ends_with(".md") { continue }
+        if change.kind is .Added { added += 1 }
+        if change.kind is .Deleted {
+            if change.old_oid == Option.Some(mine) { return .Some(change.path.clone()) }
+            gone.push(change.path.clone())
+        }
+    }
+    if added == 1 && gone.len() == 1 { .Some(gone[0].clone()) } else { .None }
+}
+
+/// A path in the repository relative to the vault, or `.None` when it is outside.
+priv fn Tracker.in_vault(t: Tracker, note: str) -> Option<str> {
+    if t.prefix.is_empty() { return .Some(note.clone()) }
+    try { .Some(note.strip_prefix("${t.prefix}/")?) } catch { std.NotFound { .. } => .None }
+}
+
 priv fn find_versions(
     t: Tracker, path: str, limit: u64,
 ) -> Vec<Version> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
@@ -372,6 +420,7 @@ priv fn find_versions(
     let .Some(head) = git.refs.resolve_head(repo)? else { return found }
     let store = git.object.Store.open(repo)?
     let note = t.in_repo(path)
+    let shown = std.path.normalize(path)
     let seen = Seen { trees: Map.new(), notes: Map.new() }
 
     // `Walk` returns everything at once, so ask for a few commits, then for more if needed. A
@@ -388,12 +437,24 @@ priv fn find_versions(
         }
         for i in checked..commits.len() {
             if seen.changed(mut store, commits[i], note)? {
+                let old = shown.clone()
+                if renamed_from(mut store, commits[i], note)? is .Some(before) {
+                    if t.in_vault(before) is .Some(inside) { old = inside.clone() }
+                }
                 found.push(Version {
                     id: commits[i].oid.to_hex(),
                     time: commits[i].commit.committer.timestamp,
                     message: commits[i].commit.summary.clone(),
+                    path: shown.clone(),
+                    old_path: old.clone(),
                 })
                 if found.len() == limit { return found }
+                if old != shown {
+                    // Older commits know the note by its old name.
+                    note = t.in_repo(old)
+                    shown = old
+                    seen.notes.clear()
+                }
             }
         }
         done = commits.len() < batch
@@ -404,8 +465,8 @@ priv fn find_versions(
 }
 
 /// The commits that changed the note, newest first, at most `limit`. This includes commits that
-/// deleted it: `text_at` fails for those, and `changes_in` shows every line as removed. Renames
-/// are not followed.
+/// deleted it: `text_at` fails for those, and `changes_in` shows every line as removed. Renames are
+/// followed, so use each version's own path to read it.
 pub fn Tracker.versions(
     t: Tracker, path: str, limit: u64,
 ) -> Vec<Version> needs { std.sys.Fs } fails { GitFailed } {
@@ -437,7 +498,7 @@ priv fn read_after(
 }
 
 priv fn read_sides(
-    t: Tracker, id: str, path: str,
+    t: Tracker, id: str, path: str, old_path: str,
 ) -> Sides needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let store = git.object.Store.open(git.discover(t.root)?)?
     let note = t.in_repo(path)
@@ -447,7 +508,7 @@ priv fn read_sides(
     let before: Option<Vec<u8>> = .None
     if !commit.parents.is_empty() && !store.is_shallow(oid) {
         let parent = store.read_commit(commit.parents[0])?
-        before = note_bytes(mut store, parent.tree, note)?
+        before = note_bytes(mut store, parent.tree, t.in_repo(old_path))?
     }
     Sides { before, after }
 }
@@ -475,7 +536,14 @@ pub fn Tracker.text_at(
 pub fn Tracker.changes_in(
     t: Tracker, id: str, path: str,
 ) -> Vec<DiffLine> needs { std.sys.Fs } fails { GitFailed } {
-    let sides: Sides = try { read_sides(t, id, path)? } catch {
+    t.changes_from(id, path, path)?
+}
+
+/// Like `changes_in`, for a commit that renamed the note from `old_path`.
+pub fn Tracker.changes_from(
+    t: Tracker, id: str, path: str, old_path: str,
+) -> Vec<DiffLine> needs { std.sys.Fs } fails { GitFailed } {
+    let sides: Sides = try { read_sides(t, id, path, old_path)? } catch {
         std.sys.IoError { kind, .. } => fail GitFailed { reason: not_opened(kind) },
         e => fail GitFailed { reason: not_read(e) },
     }

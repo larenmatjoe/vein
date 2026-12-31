@@ -46,14 +46,14 @@ priv fn Timeline.show(mut l: Timeline, t: vein.history.Tracker) needs { std.sys.
     l.lines = []
     l.problem = ""
     if l.versions.is_empty() { return }
-    let id = l.versions[l.selected].id.clone()
+    let version = l.versions[l.selected].clone()
     try {
         if l.full {
-            for text in t.text_at(id, l.path)?.lines() {
+            for text in t.text_at(version.id, version.path)?.lines() {
                 l.lines.push(vein.history.DiffLine { kind: .Same, text: text.clone() })
             }
         } else {
-            l.lines = near_changes(t.changes_in(id, l.path)?)
+            l.lines = near_changes(t.changes_from(version.id, version.path, version.old_path)?)
         }
     } catch {
         vein.history.GitFailed { reason } => l.problem = reason
@@ -141,6 +141,9 @@ pub fn Timeline.draw<Msg>(mut l: Timeline, mut v: tui.View<Msg>, cols: u16, rows
         v.col(width: .Fill, height: .Fill, clip: true, padding: tui.Insets { left: 1 }) { mut v =>
             v.text(if l.full { "This version" } else { "Changes in this version" }, foreground: quiet)
             if !l.problem.is_empty() { v.text_untrusted(l.problem, wrap: true, width: .Fill) }
+            if l.problem.is_empty() && l.lines.is_empty() && !l.versions.is_empty() {
+                v.text("The text did not change.", foreground: quiet)
+            }
             l.draw_lines(mut v, text_cols)
         }
     }
@@ -158,7 +161,7 @@ priv fn Timeline.draw_list<Msg>(mut l: Timeline, mut v: tui.View<Msg>) {
     if l.selected >= l.top + l.height { l.top = l.selected + 1 - l.height }
     for i in l.top..std.num.min(l.top + l.height, l.versions.len()) {
         // Vein's own messages repeat the path, which is already in the title.
-        let message = l.versions[i].message.strip_suffix(" ${l.path}") ?? l.versions[i].message.clone()
+        let message = l.versions[i].message.strip_suffix(" ${l.versions[i].path}") ?? l.versions[i].message.clone()
         v.text_untrusted("${age(l.versions[i].time, l.now)}  $message", width: .Fill, reverse: i == l.selected)
     }
 }

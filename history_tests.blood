@@ -511,3 +511,52 @@ test "text_at explains a bad id and text that is not UTF-8" {
         assert text_failure(t, unknown, "latin1.md") == "this version is missing from the repository"
     }
 }
+
+// --- Renames and deletions ---------------------------------------------------------------------
+
+test "history follows a rename, and each version is read by its own path" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for folder in ["", "notes"] {
+            let root = std.path.join(tmp.path(), "r$folder")
+            let t = new_tracker(root, folder)?
+            save(t, "a.md", "one\n")?
+            save(t, "a.md", "two\n")?
+            save(t, "other.md", "see [[a]]\n")?
+            // Someone else's staged file must stay out of the commit.
+            put(t, "staged.md", "mine\n")?
+            git_in(root, ["add", "."])?
+            std.sys.Fs.make_dir_all(std.path.join(root, t.in_repo("sub")))?
+            std.sys.Fs.rename(std.path.join(root, t.in_repo("a.md")), std.path.join(root, t.in_repo("sub/b.md")))?
+            put(t, "other.md", "see [[b]]\n")?
+            t.commit_change(["a.md", "sub/b.md", "other.md"], "Rename a.md to sub/b.md")?
+            assert git_in(root, ["status", "--short"])?.trim() == "A  ${t.in_repo("staged.md")}"
+            save(t, "sub/b.md", "three\n")?
+
+            let v = t.versions("sub/b.md", 10)?
+            assert messages(v) == "Update sub/b.md|Rename a.md to sub/b.md|Update a.md|Create a.md"
+            assert v[0].path == "sub/b.md" && v[1].old_path == "a.md" && v[2].path == "a.md"
+            assert t.text_at(v[3].id, v[3].path)? == "one\n"
+            assert marks(t.changes_from(v[1].id, v[1].path, v[1].old_path)?) == " two"
+            assert marks(t.changes_from(v[2].id, v[2].path, v[2].old_path)?) == "-one|+two"
+        }
+    }
+}
+
+test "a deletion with several new notes of other text is not taken for a rename" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        save(t, "a.md", "one\n")?
+        std.sys.Fs.remove(std.path.join(t.root, "a.md"))?
+        put(t, "b.md", "x\n")?
+        put(t, "c.md", "y\n")?
+        t.commit_change(["a.md", "b.md", "c.md"], "Mixed")?
+        assert messages(t.versions("a.md", 10)?) == "Mixed|Create a.md"
+        assert messages(t.versions("b.md", 10)?) == "Mixed"
+    }
+}
