@@ -30,8 +30,9 @@ Without them notes are still saved, but no versions are recorded.
 | Key | Action |
 |---|---|
 | `Ctrl+S` | Save, and record a version |
-| `Ctrl+G` | History: compare and restore versions |
-| `Ctrl+E` | Preview |
+| `Ctrl+G` | History: compare and restore versions. There: `N` names a version, `L` shows when each line last changed, `A` shows all notes |
+| `Ctrl+E` | Preview. There: `P` makes a PDF |
+| `Ctrl+K` | Tasks: every `- [ ]` in your notes. `Space` ticks one |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `[[` | Start a link; arrows choose a note, `Enter` accepts |
 | `Ctrl+O` | Follow the link under the cursor |
@@ -49,7 +50,11 @@ Without them notes are still saved, but no versions are recorded.
 ## Good to know
 
 - Vein commits only the notes it changes. It never pushes, pulls or rewrites history.
-- To bring back a deleted note, make one with the same name, open its history and restore.
+- To bring back a deleted note: `Ctrl+G`, `A` (not needed when no note is open), `2`, then `R`.
+- A task can have a due date: `- [ ] pay rent due:2027-01-05`, or `📅 2027-01-05`.
+- PDFs need the [Typst](https://typst.app) program. On NixOS, add `typst` to your packages. The PDF
+  goes beside the note, and Vein does not commit it.
+- Version names are git tags under `vein/`. Vein never pushes them, but `git push --tags` would.
 - Changes made by other programs to links show up after a restart.
 
 ## Development

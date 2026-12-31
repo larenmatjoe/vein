@@ -57,11 +57,11 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 
 ## Phase 5: Tasks, PDF export, more from git
 
-- [ ] 5.1 Tasks: find every `- [ ]` in the vault, group by date, tick one as a commit
-- [ ] 5.2 Export a note to PDF with the `typst` program
-- [ ] 5.3 Vault history: recent changes, deleted notes (with restore), on this day
-- [ ] 5.4 Line dates: when each line of a note was last changed
-- [ ] 5.5 Named versions
-- [ ] 5.6 Connect all of it to the app, with keys, help and README
+- [x] 5.1 Tasks: find every `- [ ]` in the vault, group by date, tick one as a commit
+- [x] 5.2 Export a note to PDF with the `typst` program
+- [x] 5.3 Vault history: recent changes, deleted notes (with restore), on this day
+- [x] 5.4 Line dates: when each line of a note was last changed
+- [x] 5.5 Named versions
+- [x] 5.6 Connect all of it to the app, with keys, help and README
 
 More options are in [research.md](research.md).

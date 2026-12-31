@@ -2,8 +2,7 @@
 
 ## Shape
 
-The core knows nothing about the screen. The terminal app is one front end over it; a
-desktop window can be a second one later.
+The core knows nothing about the screen. The terminal app is a front end over it.
 
 ```
               main            arguments, wiring, terminal setup
@@ -25,6 +24,11 @@ desktop window can be a second one later.
 | `vein.app` | App state, `Msg` type, update function, drawing | `tui` |
 | `vein.editor` | Note text, cursor, undo, wrapping | `tui` (drawing only) |
 | `vein.timeline` | The history screen of one note | `tui`, `history` |
+| `vein.linedates` | When each line of a note last changed | `tui`, `git` program |
+| `vein.names` | Names for versions, kept as git tags | `git` program |
+| `vein.activity` | Recent changes, deleted notes and "on this day" for the vault | `tui`, `git` program |
+| `vein.todo` | Tasks from all notes | `tui`, `md`, `vault` |
+| `vein.export` | Turn a note into Typst source, and that into a PDF | `md`, `preview`, `typst` program |
 | `vein.finder` | The search screen | `tui`, `vault` |
 | `vein.preview` | The Markdown preview | `tui`, `md`, `links` |
 | `vein.vault` | List, read, write, create and rename notes; detect outside changes | filesystem |

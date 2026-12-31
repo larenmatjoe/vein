@@ -3,6 +3,20 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2026-12-31: Phase 5 finished: tasks, PDF export, more from git
+
+298 tests pass, and every new feature was used in the built program.
+
+- **How:** four agents wrote `todo`, `export`, `activity`, and `linedates` with `names`, each in its own
+  worktree. The app was connected here, one merge at a time.
+- **PDF:** a note full of Typst code came out as plain text, and a file outside the vault was not read.
+  Typst can load files linked inside an SVG, so SVGs that link to other files are not shown.
+- **Restore:** a save result was first ignored, so "Restored" could have been wrong. Fixed.
+- **Checked by breaking it:** the agents removed safeguards for ticking, escaping, naming and renamed
+  notes, and tests failed each time.
+- **Limits:** quotes and lists nested more than 8 deep are flattened in PDFs; the app waits while Typst
+  runs; ticking a repeating task does not make the next one.
+
 ## 2026-12-31: Phase 4 finished
 
 Rename, delete, tags, daily notes, link suggestions, help and a README. 202 tests pass, and each

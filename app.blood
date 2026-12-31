@@ -494,6 +494,7 @@ priv fn App.timeline_key(
         a.modal = .NameVersion
         return .Redraw
     }
+    a.status = ""
     a.timeline.key(t, code)
     .Redraw
 }
@@ -557,6 +558,7 @@ priv fn App.tasks_key(
     }
     let task: Option<vein.todo.Task> = if code == terminal.KEY_ENTER { a.todo.choice() } else { .None }
     if code != terminal.KEY_ESCAPE && task is .None {
+        a.status = ""
         a.todo.key(code)
         return .Redraw
     }
@@ -1346,7 +1348,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             a.todo.draw(mut v, cols, rows)
             v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
                 v.text_untrusted(a.status, width: .Fill)
-                v.text("Space tick  Enter open  A show done  Esc back", foreground: quiet)
+                if a.status.is_empty() { v.text("Space tick  Enter open  A show done  Esc back", foreground: quiet) }
             }
         }
         return
@@ -1358,7 +1360,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             a.timeline.draw(mut v, cols, rows)
             v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
                 v.text_untrusted(a.status, width: .Fill)
-                v.text("Enter whole text  R restore  N name  L line dates  A all notes  Esc back", foreground: quiet)
+                if a.status.is_empty() { v.text("Enter whole text  R restore  N name  L line dates  A all notes  Esc back", foreground: quiet) }
             }
             a.draw_modal(mut v)
         }
