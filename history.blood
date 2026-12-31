@@ -1,0 +1,517 @@
+/// Git history of single notes: commit one, list its versions, read an old one, compare.
+/// Writing goes through the installed `git` program, reading through the `git` package.
+namespace vein.history
+
+/// Limits for one git call. A commit may run the user's hooks, so it gets longer.
+priv const READ_LIMIT_NS: u64 = 10_000_000_000
+priv const WRITE_LIMIT_NS: u64 = 30_000_000_000
+
+/// Longest text from git that goes into a reason, in bytes.
+priv const MAX_REASON: u64 = 100
+
+/// How many commits the first pass of `versions` looks at; each further pass looks at four times more.
+priv const FIRST_BATCH: u64 = 256
+
+/// A vault inside a git repository.
+@derive(Eq, Show)
+pub struct Tracker {
+    /// The repository's root folder, as an absolute path.
+    pub root: str
+    /// The vault folder relative to `root`, without a trailing `/`; `""` when they are the same.
+    pub prefix: str
+}
+
+@derive(Eq, Show)
+pub enum Detected {
+    Tracked(Tracker)
+    NoRepo
+    GitMissing
+}
+
+/// Why a git operation failed: one short line for the status bar.
+@derive(Eq, Show)
+pub struct GitFailed { pub reason: str }
+
+@derive(Eq, Show)
+pub enum Committed {
+    Done { id: str }
+    NothingToCommit
+}
+
+/// One commit that changed a note.
+@derive(Eq, Show)
+pub struct Version {
+    /// The full commit id.
+    pub id: str
+    /// When it was committed, in seconds since 1970 (UTC).
+    pub time: i64
+    /// The first line of the commit message.
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Same, Added, Removed }
+
+@derive(Eq, Show)
+pub struct DiffLine {
+    pub kind: LineKind
+    /// The line without its line feed.
+    pub text: str
+}
+
+// --- Running git -------------------------------------------------------------------------------
+
+/// Variables of ours, plus those that would point git at another repository, change how it reads
+/// paths, or let `gpg` ask for a passphrase on our terminal.
+priv fn is_replaced(name: str) -> bool {
+    match name {
+        "GIT_TERMINAL_PROMPT" | "GIT_ASKPASS" | "SSH_ASKPASS" | "SSH_ASKPASS_REQUIRE" => true,
+        "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_PAGER" => true,
+        "LC_ALL" | "LANGUAGE" | "GPG_TTY" => true,
+        "GIT_DIR" | "GIT_WORK_TREE" | "GIT_COMMON_DIR" | "GIT_INDEX_FILE" | "GIT_PREFIX" => true,
+        "GIT_OBJECT_DIRECTORY" | "GIT_ALTERNATE_OBJECT_DIRECTORIES" | "GIT_NAMESPACE" => true,
+        "GIT_LITERAL_PATHSPECS" | "GIT_GLOB_PATHSPECS" => true,
+        "GIT_NOGLOB_PATHSPECS" | "GIT_ICASE_PATHSPECS" => true,
+        _ => false,
+    }
+}
+
+/// The whole environment for git. `Command.env` replaces the inherited one, so this copies it
+/// (git needs `HOME` and `PATH`) and then rules out prompts and editors. The fixed locale keeps
+/// git's messages in English, which `explain` relies on.
+priv fn git_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_ASKPASS=false",
+        "SSH_ASKPASS=false",
+        "SSH_ASKPASS_REQUIRE=force",
+        "GIT_EDITOR=false",
+        "GIT_SEQUENCE_EDITOR=false",
+        "GIT_PAGER=cat",
+        "LC_ALL=C.UTF-8",
+    ]
+    for pair in std.sys.Env.vars() {
+        if is_replaced(pair.0) { continue }
+        env.push("${pair.0}=${pair.1}")
+    }
+    env
+}
+
+/// Runs git in `dir` with its output captured. Its stdin is `/dev/null`: `run_status` sees to that.
+priv fn run_git(
+    dir: str, words: Vec<str>, limit_ns: u64,
+) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for word in words { std.sys.arg(mut cmd, word) }
+    cmd.env = .Some(git_env())
+    std.sys.timeout(mut cmd, limit_ns)
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Like `run_git`, but any exit code except 0 is a failure. Returns what git printed.
+priv fn git_ok(
+    dir: str, words: Vec<str>, limit_ns: u64,
+) -> str needs { std.sys.Env, std.sys.Process } fails { GitFailed } {
+    let out: std.sys.Output = try { run_git(dir, words, limit_ns)? } catch {
+        std.sys.IoError { kind, .. } => fail GitFailed { reason: not_run(kind) },
+    }
+    if !(out.status is .Code(0)) { fail GitFailed { reason: explain(words[0], out) } }
+    out.stdout
+}
+
+/// Why git could not be started or did not finish.
+priv fn not_run(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "git is not installed",
+        .TimedOut => "git took too long and was stopped",
+        _ => "git could not be run: ${kind.message()}",
+    }
+}
+
+/// Turns the output of a failed `git STEP` into one readable line.
+priv fn explain(step: str, out: std.sys.Output) -> str {
+    let err: view str = out.stderr
+    if err.contains(".lock': File exists") {
+        return "the repository is locked; another git command may be running"
+    }
+    if err.contains("Please tell me who you are") {
+        return "git does not know your name and email; set user.name and user.email"
+    }
+    if err.contains("failed to sign") { return "git could not sign the commit" }
+    if err.contains("dubious ownership") {
+        return "git does not trust this folder; see git's safe.directory setting"
+    }
+    if err.contains("ignored by one of your .gitignore files") {
+        return "this note is ignored by .gitignore"
+    }
+    if err.contains("partial commit during") || err.contains("unmerged files") {
+        return "a merge or rebase is in progress; finish it first"
+    }
+    let line = main_line(out)
+    if line.is_empty() { "git $step failed" } else { "git $step failed: $line" }
+}
+
+/// The line of a failed command's output that says most: git's own error, else the last line,
+/// which is where a hook usually puts its verdict.
+priv fn main_line(out: std.sys.Output) -> str {
+    for line in out.stderr.lines() {
+        if line.starts_with("fatal: ") || line.starts_with("error: ") {
+            return shorten(line[7..])
+        }
+    }
+    let last = last_line(out.stderr)
+    if last.is_empty() { last = last_line(out.stdout) }
+    shorten(last)
+}
+
+priv fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() {
+        if !line.trim().is_empty() { last = line.clone() }
+    }
+    last
+}
+
+/// Makes text from git safe to show in one line of the terminal.
+priv fn shorten(text: str) -> str {
+    let shown = std.text.escape_term_hazards(text.trim())
+    if shown.len() <= MAX_REASON { return shown }
+    let cut = shown[0..shown.floor_char_boundary(MAX_REASON)].clone()
+    cut.push("...")
+    cut
+}
+
+// --- Finding and creating the repository -------------------------------------------------------
+
+priv enum Located {
+    Found(Tracker)
+    Outside
+    Missing
+    /// Git ran, but there is something wrong that creating a repository would not fix.
+    Refused { reason: str }
+}
+
+priv fn locate(vault_root: str) -> Located needs { std.sys.Env, std.sys.Process } {
+    let top: std.sys.Output = try {
+        run_git(vault_root, ["rev-parse", "--show-toplevel"], READ_LIMIT_NS)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Missing,
+        std.sys.IoError { kind, .. } => return .Refused(not_run(kind)),
+    }
+    if !(top.status is .Code(0)) {
+        if top.stderr.contains("not a git repository") { return .Outside }
+        return .Refused(explain("rev-parse", top))
+    }
+    // Asked for separately, so a line feed in a folder name cannot mix up the two answers.
+    let inside: str = try {
+        git_ok(vault_root, ["rev-parse", "--show-prefix"], READ_LIMIT_NS)?
+    } catch {
+        GitFailed { reason } => return .Refused(reason),
+    }
+    let folder = without_end(inside, "\n")
+    .Found(Tracker { root: without_end(top.stdout, "\n"), prefix: without_end(folder, "/") })
+}
+
+priv fn without_end(text: str, end: str) -> str { text.strip_suffix(end) ?? text.clone() }
+
+/// Finds the repository that holds the vault. `NoRepo` also covers a repository git refuses to
+/// use; `init` then says what is wrong instead of creating a second one inside it.
+pub fn detect(vault_root: str) -> Detected needs { std.sys.Env, std.sys.Process } {
+    let place = locate(vault_root)
+    match move place {
+        .Found(t) => .Tracked(t),
+        .Missing => .GitMissing,
+        .Outside => .NoRepo,
+        .Refused { .. } => .NoRepo,
+    }
+}
+
+/// Creates a repository in the vault folder. Only call this after the user agreed. If the vault
+/// is already in a repository, that one is returned and nothing is created.
+pub fn init(vault_root: str) -> Tracker needs { std.sys.Env, std.sys.Process } fails { GitFailed } {
+    let before = locate(vault_root)
+    match move before {
+        .Found(t) => return t,
+        .Missing => fail GitFailed { reason: "git is not installed" },
+        .Refused { reason } => fail GitFailed { reason: reason },
+        .Outside => (),
+    }
+    let _ = git_ok(vault_root, ["init", "--quiet"], WRITE_LIMIT_NS)?
+    let after = locate(vault_root)
+    match move after {
+        .Found(t) => t,
+        .Refused { reason } => fail GitFailed { reason: reason },
+        .Missing => fail GitFailed { reason: "git is not installed" },
+        .Outside => fail GitFailed { reason: "the new repository could not be found" },
+    }
+}
+
+// --- Saving ------------------------------------------------------------------------------------
+
+/// A note's path relative to the repository root.
+fn Tracker.in_repo(t: Tracker, path: str) -> str {
+    if t.prefix.is_empty() { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(t.prefix, path))
+}
+
+/// Commits the note at `path` (relative to the vault) as it is on disk, and nothing else.
+pub fn Tracker.commit_note(
+    t: Tracker, path: str,
+) -> Committed needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailed } {
+    let note = t.in_repo(path)
+    // `git add` on a missing file would stage its deletion.
+    let on_disk: bool = try { std.sys.Fs.exists(std.path.join(t.root, note))? } catch {
+        std.sys.IoError { kind, .. } => fail GitFailed { reason: "the note cannot be read: ${kind.message()}" },
+    }
+    if !on_disk { fail GitFailed { reason: "the note is not on disk" } }
+
+    // `:(top,literal)` turns off pathspec characters for this path only. The option
+    // `--literal-pathspecs` does too, but it reaches the user's hooks through the environment.
+    let spec = ":(top,literal)${note}"
+    let _ = git_ok(t.root, ["add", "--", spec.clone()], WRITE_LIMIT_NS)?
+
+    // Prints "A" or "M" and the path, or nothing when the note is the same as in the last commit.
+    // This also works before the first commit.
+    let change = git_ok(
+        t.root,
+        ["diff", "--cached", "--name-status", "--no-renames", "--no-color", "-z", "--", spec.clone()],
+        READ_LIMIT_NS,
+    )?
+    if change.is_empty() { return .NothingToCommit }
+    let verb = if change.starts_with("A") { "Create" } else { "Update" }
+    let message = "$verb ${std.text.escape_term_hazards(path)}"
+    let _ = git_ok(
+        t.root,
+        ["commit", "--quiet", "--only", "-m", message.clone(), "--", spec.clone()],
+        WRITE_LIMIT_NS,
+    )?
+    let head = git_ok(t.root, ["rev-parse", "--verify", "HEAD"], READ_LIMIT_NS)?
+    .Done(head.trim())
+}
+
+// --- Reading -----------------------------------------------------------------------------------
+
+/// Why the repository could not be read.
+priv fn not_read(e: git.Error) -> str {
+    match e {
+        .NotARepo => "the git repository is gone",
+        .InvalidOid => "this is not a version id",
+        .ObjectNotFound => "this version is missing from the repository",
+        .UnsupportedFormat => "this repository uses a format Vein cannot read",
+        .ObjectTooLarge { .. } => "this version is too large to read",
+        _ => "the repository cannot be read (${e})",
+    }
+}
+
+priv fn not_opened(kind: std.sys.IoKind) -> str { "the repository cannot be read: ${kind.message()}" }
+
+/// The id of the note's content in a commit's file tree, or `.None` when it has no such file.
+priv fn note_blob(
+    mut store: git.object.Store, tree: git.Oid, note: str,
+) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try {
+        let entry = store.read_tree_path(tree, note)?
+        if entry.is_file() { .Some(entry.oid) } else { .None }
+    } catch {
+        git.Error.PathNotFound => .None,
+        _ => ?,
+    }
+}
+
+/// What `versions` has looked up so far. Neighbouring commits share trees, so this saves reads.
+priv struct Seen {
+    /// Commit id to file tree id.
+    trees: Map<git.Oid, git.Oid>
+    /// File tree id to the note's content id.
+    notes: Map<git.Oid, Option<git.Oid>>
+}
+
+priv fn Seen.note(
+    mut seen: Seen, mut store: git.object.Store, tree: git.Oid, note: str,
+) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if seen.notes.lookup(tree) is .Some(known) { return known }
+    let blob = note_blob(mut store, tree, note)?
+    seen.notes.insert(tree, blob)
+    blob
+}
+
+priv fn Seen.tree_of(
+    mut seen: Seen, mut store: git.object.Store, commit: git.Oid,
+) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if seen.trees.lookup(commit) is .Some(known) { return known }
+    let tree = store.read_commit(commit)?.tree
+    seen.trees.insert(commit, tree)
+    tree
+}
+
+/// Whether a commit changed the note. A merge counts only if the note differs from every parent:
+/// otherwise the change is an older commit's, and that one is listed. A deletion is a change.
+priv fn Seen.changed(
+    mut seen: Seen, mut store: git.object.Store, entry: git.rev.Entry, note: str,
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let mine = seen.note(mut store, entry.commit.tree, note)?
+    // A shallow clone lacks the parents of its oldest commits.
+    if entry.commit.parents.is_empty() || store.is_shallow(entry.oid) { return mine.is_some() }
+    for parent in entry.commit.parents {
+        let tree = seen.tree_of(mut store, parent)?
+        let theirs = seen.note(mut store, tree, note)?
+        if theirs == mine { return false }
+    }
+    true
+}
+
+priv fn find_versions(
+    t: Tracker, path: str, limit: u64,
+) -> Vec<Version> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let found: Vec<Version> = []
+    if limit == 0 { return found }
+    let repo = git.discover(t.root)?
+    // No commits yet.
+    let .Some(head) = git.refs.resolve_head(repo)? else { return found }
+    let store = git.object.Store.open(repo)?
+    let note = t.in_repo(path)
+    let seen = Seen { trees: Map.new(), notes: Map.new() }
+
+    // `Walk` returns everything at once, so ask for a few commits, then for more if needed. A
+    // longer walk starts with the same commits, and those are skipped.
+    let checked: u64 = 0
+    let batch: u64 = FIRST_BATCH
+    let done = false
+    while !done {
+        let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: batch })
+        walk.push(head)
+        let commits = walk.walk(mut store)?
+        for i in checked..commits.len() {
+            seen.trees.insert(commits[i].oid, commits[i].commit.tree)
+        }
+        for i in checked..commits.len() {
+            if seen.changed(mut store, commits[i], note)? {
+                found.push(Version {
+                    id: commits[i].oid.to_hex(),
+                    time: commits[i].commit.committer.timestamp,
+                    message: commits[i].commit.summary.clone(),
+                })
+                if found.len() == limit { return found }
+            }
+        }
+        done = commits.len() < batch
+        checked = commits.len()
+        batch *= 4
+    }
+    found
+}
+
+/// The commits that changed the note, newest first, at most `limit`. This includes commits that
+/// deleted it: `text_at` fails for those, and `changes_in` shows every line as removed. Renames
+/// are not followed.
+pub fn Tracker.versions(
+    t: Tracker, path: str, limit: u64,
+) -> Vec<Version> needs { std.sys.Fs } fails { GitFailed } {
+    try { find_versions(t, path, limit)? } catch {
+        std.sys.IoError { kind, .. } => fail GitFailed { reason: not_opened(kind) },
+        e => fail GitFailed { reason: not_read(e) },
+    }
+}
+
+/// The note in one commit and in its first parent; `.None` where it does not exist.
+priv struct Sides {
+    before: Option<Vec<u8>>
+    after: Option<Vec<u8>>
+}
+
+priv fn note_bytes(
+    mut store: git.object.Store, tree: git.Oid, note: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(blob) = note_blob(mut store, tree, note)? else { return .None }
+    .Some(store.read_blob(blob)?)
+}
+
+priv fn read_after(
+    t: Tracker, id: str, path: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let store = git.object.Store.open(git.discover(t.root)?)?
+    let commit = store.read_commit(git.Oid.parse(id)?)?
+    note_bytes(mut store, commit.tree, t.in_repo(path))?
+}
+
+priv fn read_sides(
+    t: Tracker, id: str, path: str,
+) -> Sides needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let store = git.object.Store.open(git.discover(t.root)?)?
+    let note = t.in_repo(path)
+    let oid = git.Oid.parse(id)?
+    let commit = store.read_commit(oid)?
+    let after = note_bytes(mut store, commit.tree, note)?
+    let before: Option<Vec<u8>> = .None
+    if !commit.parents.is_empty() && !store.is_shallow(oid) {
+        let parent = store.read_commit(commit.parents[0])?
+        before = note_bytes(mut store, parent.tree, note)?
+    }
+    Sides { before, after }
+}
+
+priv fn as_text(bytes: [u8]) -> str fails { GitFailed } {
+    try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => fail GitFailed { reason: "this version is not valid UTF-8 text" },
+    }
+}
+
+/// The note's full text in the commit `id`, which must be a full commit id.
+pub fn Tracker.text_at(
+    t: Tracker, id: str, path: str,
+) -> str needs { std.sys.Fs } fails { GitFailed } {
+    let content: Option<Vec<u8>> = try { read_after(t, id, path)? } catch {
+        std.sys.IoError { kind, .. } => fail GitFailed { reason: not_opened(kind) },
+        e => fail GitFailed { reason: not_read(e) },
+    }
+    if content is .Some(bytes) { return as_text(bytes)? }
+    fail GitFailed { reason: "the note does not exist in this version" }
+}
+
+/// What the commit `id` changed in the note, against the commit's first parent. All lines are
+/// `Added` when the note was new, and `Removed` when it was deleted.
+pub fn Tracker.changes_in(
+    t: Tracker, id: str, path: str,
+) -> Vec<DiffLine> needs { std.sys.Fs } fails { GitFailed } {
+    let sides: Sides = try { read_sides(t, id, path)? } catch {
+        std.sys.IoError { kind, .. } => fail GitFailed { reason: not_opened(kind) },
+        e => fail GitFailed { reason: not_read(e) },
+    }
+    let old = if sides.before is .Some(bytes) { as_text(bytes)? } else { "" }
+    let new = if sides.after is .Some(bytes) { as_text(bytes)? } else { "" }
+    diff_lines(old, new)
+}
+
+// --- Comparing ---------------------------------------------------------------------------------
+
+/// Splits like the `diff` package does: a final line feed does not start another line.
+priv fn lines_of(text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    if text.is_empty() || text.ends_with("\n") {
+        let last = lines.len() - 1
+        lines.truncate(last)
+    }
+    lines
+}
+
+priv fn push_lines(mut out: Vec<DiffLine>, kind: LineKind, lines: Vec<str>, start: u64, count: u64) {
+    for i in start..(start + count) { out.push(DiffLine { kind: kind, text: lines[i].clone() }) }
+}
+
+/// Every line of both texts in order, marked as kept, added or removed. A last line that only
+/// gained or lost its line feed counts as changed.
+pub fn diff_lines(old: str, new: str) -> Vec<DiffLine> {
+    let before = lines_of(old)
+    let after = lines_of(new)
+    let out: Vec<DiffLine> = []
+    for edit in diff.diff_lines(old, new) {
+        match edit.op {
+            .Equal => push_lines(mut out, .Same, before, edit.a_start, edit.a_len),
+            .Delete => push_lines(mut out, .Removed, before, edit.a_start, edit.a_len),
+            .Insert => push_lines(mut out, .Added, after, edit.b_start, edit.b_len),
+        }
+    }
+    out
+}

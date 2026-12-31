@@ -1,0 +1,513 @@
+/// Tests for `vein.history`. All but the `diff_lines` ones run real git in a temporary folder,
+/// cut off from the user's own git settings.
+namespace vein.history
+
+// --- Helpers -----------------------------------------------------------------------------------
+
+/// Hides the user's git settings and identity from every git call in a test.
+priv fn no_user_settings() -> std.sys.EnvPatch fails { std.Malformed } {
+    let patch = std.sys.EnvPatch.new()
+    patch = patch.set("GIT_CONFIG_GLOBAL", "/dev/null")?
+    patch = patch.set("GIT_CONFIG_NOSYSTEM", "1")?
+    for name in [
+        "EMAIL", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+        "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE",
+    ] {
+        patch = patch.unset(name)
+    }
+    patch
+}
+
+priv fn git_in(dir: str, words: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { GitFailed } {
+    git_ok(dir, words, WRITE_LIMIT_NS)?
+}
+
+/// Creates a repository with a made-up identity of its own, and tracks `folder` inside it.
+priv fn new_tracker(
+    root: str, folder: str,
+) -> Tracker needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailed, std.sys.IoError } {
+    let vault = std.path.join(root, folder)
+    std.sys.Fs.make_dir_all(vault)?
+    let _ = git_in(root, ["init", "--quiet", "-b", "main"])?
+    let _ = git_in(root, ["config", "user.name", "Test Person"])?
+    let _ = git_in(root, ["config", "user.email", "test@example.com"])?
+    let found = detect(vault)
+    match move found {
+        .Tracked(t) => t,
+        .NoRepo | .GitMissing => fail GitFailed { reason: "the test repository was not detected" },
+    }
+}
+
+/// Writes a file, given relative to the vault.
+priv fn put(t: Tracker, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(t.root, t.in_repo(path))
+    let folder = std.path.parent(full) ?? t.root.clone()
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(full, text)?
+}
+
+/// Commits a note that must have changed, and returns the commit id.
+priv fn commit_new(
+    t: Tracker, path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailed } {
+    let done = t.commit_note(path)?
+    match move done {
+        .Done { id } => id,
+        .NothingToCommit => fail GitFailed { reason: "expected a commit" },
+    }
+}
+
+/// Saves a note and commits it.
+priv fn save(
+    t: Tracker, path: str, text: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailed, std.sys.IoError } {
+    put(t, path, text)?
+    commit_new(t, path)?
+}
+
+/// Why committing the note fails, or `""` when it does not.
+priv fn commit_failure(
+    t: Tracker, path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = t.commit_note(path)?
+        ""
+    } catch {
+        GitFailed { reason } => reason,
+    }
+}
+
+priv fn text_failure(t: Tracker, id: str, path: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = t.text_at(id, path)?
+        ""
+    } catch {
+        GitFailed { reason } => reason,
+    }
+}
+
+/// One line per entry, marked like a patch: `" same|-old|+new"`.
+priv fn marks(lines: Vec<DiffLine>) -> str {
+    let out: Vec<str> = []
+    for line in lines {
+        let mark = match line.kind {
+            .Same => " ",
+            .Added => "+",
+            .Removed => "-",
+        }
+        out.push("${mark}${line.text}")
+    }
+    std.text.join(out, "|")
+}
+
+priv fn messages(versions: Vec<Version>) -> str {
+    let out: Vec<str> = []
+    for version in versions { out.push(version.message.clone()) }
+    std.text.join(out, "|")
+}
+
+priv fn commit_count(t: Tracker) -> str needs { std.sys.Env, std.sys.Process } fails { GitFailed } {
+    git_in(t.root, ["rev-list", "--count", "HEAD"])?.trim()
+}
+
+/// Stands in for a machine without git.
+priv layer NoGitProgram: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+    ..
+}
+
+/// Stands in for a git that never finishes.
+priv layer StuckGit: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(.TimedOut, cmd.program)
+    }
+    ..
+}
+
+// --- diff_lines --------------------------------------------------------------------------------
+
+test "diff_lines keeps equal lines and shows a change as removed, then added" {
+    assert marks(diff_lines("# Blood\nold\nend\n", "# Blood\nnew\nend\n")) == " # Blood|-old|+new| end"
+}
+
+test "diff_lines handles empty texts" {
+    assert diff_lines("", "").is_empty()
+    assert marks(diff_lines("", "a\nb\n")) == "+a|+b"
+    assert marks(diff_lines("a\nb\n", "")) == "-a|-b"
+}
+
+test "diff_lines keeps every line of equal texts, blank ones included" {
+    assert marks(diff_lines("a\n\nb\n", "a\n\nb\n")) == " a| | b"
+    assert marks(diff_lines("a\nb", "a\nb")) == " a| b"
+}
+
+test "diff_lines shows a missing final line feed as a change" {
+    assert marks(diff_lines("a\nb", "a\nb\n")) == " a|-b|+b"
+}
+
+test "diff_lines keeps characters outside ASCII whole" {
+    assert marks(diff_lines("é\n", "é\n日本\n")) == " é|+日本"
+}
+
+// --- Environment and failures without git ------------------------------------------------------
+
+test "git gets the user's environment, without prompts, editors or another repository" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/someone")
+        std.sys.Env.Test.set("PATH", "/some/bin")
+        std.sys.Env.Test.set("GIT_DIR", "/elsewhere/.git")
+        std.sys.Env.Test.set("GIT_EDITOR", "vim")
+        std.sys.Env.Test.set("GIT_TERMINAL_PROMPT", "1")
+        let env = git_env()
+        assert env.contains("HOME=/home/someone")
+        assert env.contains("PATH=/some/bin")
+        assert env.contains("GIT_TERMINAL_PROMPT=0")
+        assert env.contains("GIT_EDITOR=false")
+        assert !env.contains("GIT_DIR=/elsewhere/.git")
+        assert !env.contains("GIT_EDITOR=vim")
+        assert !env.contains("GIT_TERMINAL_PROMPT=1")
+    }
+}
+
+test "a missing git program is reported" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, NoGitProgram } {
+        assert detect("/vault") is .GitMissing
+        let reason = try { let _ = init("/vault")?; "" } catch { GitFailed { reason } => reason }
+        assert reason == "git is not installed"
+    }
+}
+
+test "a timeout is reported" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, StuckGit } {
+        let reason = try { let _ = init("/vault")?; "" } catch { GitFailed { reason } => reason }
+        assert reason == "git took too long and was stopped"
+    }
+}
+
+// --- detect and init ---------------------------------------------------------------------------
+
+test "detect finds no repository until init creates one, and init does not create a second" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        assert detect(tmp.path()) is .NoRepo
+        let t = init(tmp.path())?
+        assert t.prefix == ""
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), ".git"))?
+        assert detect(tmp.path()) is .Tracked(_)
+
+        let inner = std.path.join(tmp.path(), "inner")
+        std.sys.Fs.make_dir_all(inner)?
+        let same = init(inner)?
+        assert same.root == t.root
+        assert same.prefix == "inner"
+        assert !std.sys.Fs.exists(std.path.join(inner, ".git"))?
+    }
+}
+
+test "init reports a folder it cannot use instead of creating a repository" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let inside = std.path.join(t.root, ".git")
+        assert detect(inside) is .NoRepo
+        let reason = try { let _ = init(inside)?; "" } catch { GitFailed { reason } => reason }
+        assert reason.contains("work tree")
+    }
+}
+
+// --- commit_note -------------------------------------------------------------------------------
+
+test "commit_note creates, updates, and skips an unchanged note" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let first = save(t, "ideas/blood.md", "one\n")?
+        assert first == git_in(t.root, ["rev-parse", "HEAD"])?.trim()
+        assert t.commit_note("ideas/blood.md")? is .NothingToCommit
+        assert commit_count(t)? == "1"
+        let second = save(t, "ideas/blood.md", "two\n")?
+        assert second != first
+        assert git_in(t.root, ["log", "--format=%s"])? == "Update ideas/blood.md\nCreate ideas/blood.md\n"
+        // Written again with the same text.
+        put(t, "ideas/blood.md", "two\n")?
+        assert t.commit_note("ideas/blood.md")? is .NothingToCommit
+        assert commit_count(t)? == "2"
+    }
+}
+
+test "commit_note leaves another staged file staged and uncommitted" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        // Once before the first commit, and once after it.
+        put(t, "staged.txt", "staged\n")?
+        let _ = git_in(t.root, ["add", "staged.txt"])?
+        let _ = save(t, "note.md", "one\n")?
+        assert git_in(t.root, ["ls-tree", "-r", "--name-only", "HEAD"])? == "note.md\n"
+        assert git_in(t.root, ["status", "--porcelain"])? == "A  staged.txt\n"
+        let _ = save(t, "note.md", "two\n")?
+        assert git_in(t.root, ["ls-tree", "-r", "--name-only", "HEAD"])? == "note.md\n"
+        assert git_in(t.root, ["status", "--porcelain"])? == "A  staged.txt\n"
+        assert git_in(t.root, ["show", ":staged.txt"])? == "staged\n"
+    }
+}
+
+test "commit_note leaves other modified and untracked files alone" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let _ = save(t, "both.md", "one\n")?
+        // Staged with one text, then changed again without staging.
+        put(t, "both.md", "two\n")?
+        let _ = git_in(t.root, ["add", "both.md"])?
+        put(t, "both.md", "three\n")?
+        put(t, "new.md", "new\n")?
+        let _ = save(t, "note.md", "note\n")?
+        assert git_in(t.root, ["status", "--porcelain"])? == "MM both.md\n?? new.md\n"
+        assert git_in(t.root, ["show", "HEAD:both.md"])? == "one\n"
+        assert git_in(t.root, ["show", ":both.md"])? == "two\n"
+    }
+}
+
+test "commit_note takes special characters in a name literally" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        // These would match `*.md`, `[b].md` and `:!x.md` read as patterns.
+        put(t, "plain.md", "plain\n")?
+        put(t, "b.md", "plain\n")?
+        for name in ["*.md", "[b].md", ":!x.md", ":(top)y.md", "-d.md", "a b's \"é\".md"] {
+            let id = save(t, name, "text\n")?
+            // Each name ends in a zero byte, so one file gives two parts.
+            let files = git_in(t.root, ["show", "--format=", "--name-only", "-z", id.clone()])?.split("\0")
+            assert files.len() == 2
+            assert files[0] == name
+            assert t.text_at(id, name)? == "text\n"
+        }
+        assert git_in(t.root, ["status", "--porcelain"])? == "?? b.md\n?? plain.md\n"
+    }
+}
+
+test "a vault in a subfolder uses paths relative to the vault" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "docs/my notes")?
+        assert t.prefix == "docs/my notes"
+        std.sys.write_text(std.path.join(t.root, "note.md"), "same name, outside the vault\n")?
+        let id = save(t, "note.md", "inside\n")?
+        assert git_in(t.root, ["ls-tree", "-r", "--name-only", "HEAD"])? == "docs/my notes/note.md\n"
+        assert git_in(t.root, ["log", "--format=%s"])? == "Create note.md\n"
+        assert t.versions("note.md", 10)?.len() == 1
+        assert t.text_at(id, "note.md")? == "inside\n"
+        assert marks(t.changes_in(id, "note.md")?) == "+inside"
+    }
+}
+
+test "commit_note explains common failures" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        assert commit_failure(t, "missing.md") == "the note is not on disk"
+
+        put(t, ".gitignore", "secret.md\n")?
+        put(t, "secret.md", "text\n")?
+        assert commit_failure(t, "secret.md") == "this note is ignored by .gitignore"
+
+        put(t, "note.md", "text\n")?
+        let lock = std.path.join(t.root, ".git/index.lock")
+        std.sys.write_text(lock, "")?
+        assert commit_failure(t, "note.md").contains("locked")
+        // The lock is someone else's, so it must still be there.
+        assert std.sys.Fs.exists(lock)?
+        std.sys.Fs.remove(lock)?
+
+        // Without `useConfigOnly`, git may guess an identity from the machine's name.
+        let _ = git_in(t.root, ["config", "--unset", "user.email"])?
+        let _ = git_in(t.root, ["config", "user.useConfigOnly", "true"])?
+        assert commit_failure(t, "note.md").contains("user.email")
+        let _ = git_in(t.root, ["config", "user.email", "test@example.com"])?
+
+        // The failed attempts left the note staged. It can still be committed.
+        let _ = commit_new(t, "note.md")?
+        assert git_in(t.root, ["log", "--format=%s"])? == "Create note.md\n"
+    }
+}
+
+test "commit_note runs the user's hooks and signing, and reports when they fail" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let hooks = std.path.join(t.root, ".git/hooks")
+        std.sys.Fs.make_dir_all(hooks)?
+        let hook = std.path.join(hooks, "pre-commit")
+        std.sys.write_text(hook, "#!/bin/sh\necho 'too many typos' >&2\nexit 1\n")?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, hook)
+        assert std.sys.Process.run_status(chmod)?.status is .Code(0)
+        put(t, "note.md", "text\n")?
+        assert commit_failure(t, "note.md") == "git commit failed: too many typos"
+        std.sys.Fs.remove(hook)?
+
+        // `false` stands in for a signing program that fails.
+        let _ = git_in(t.root, ["config", "commit.gpgSign", "true"])?
+        let _ = git_in(t.root, ["config", "gpg.program", "false"])?
+        assert commit_failure(t, "note.md") == "git could not sign the commit"
+        assert t.versions("note.md", 10)?.is_empty()
+    }
+}
+
+// --- versions, text_at and changes_in ----------------------------------------------------------
+
+test "a repository without commits has no versions" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        assert t.versions("note.md", 10)?.is_empty()
+    }
+}
+
+test "versions lists only commits that changed the note, newest first, up to the limit" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let first = save(t, "a/note.md", "title\none\n")?
+        let _ = save(t, "a/other.md", "other\n")?
+        let second = save(t, "a/note.md", "title\ntwo\n")?
+        let _ = save(t, "a/other.md", "other again\n")?
+
+        let all = t.versions("a/note.md", 10)?
+        assert all.len() == 2
+        assert all[0].id == second
+        assert all[0].message == "Update a/note.md"
+        assert all[0].time > 1_600_000_000
+        assert all[1].id == first
+        assert all[1].message == "Create a/note.md"
+        let newest = t.versions("a/note.md", 1)?
+        assert newest.len() == 1
+        assert newest[0].id == second
+        assert t.versions("a/note.md", 0)?.is_empty()
+        assert t.versions("a/none.md", 10)?.is_empty()
+        // A folder is not a note.
+        assert t.versions("a", 10)?.is_empty()
+
+        assert t.text_at(first, "a/note.md")? == "title\none\n"
+        assert t.text_at(second, "a/note.md")? == "title\ntwo\n"
+        assert marks(t.changes_in(first, "a/note.md")?) == "+title|+one"
+        assert marks(t.changes_in(second, "a/note.md")?) == " title|-one|+two"
+    }
+}
+
+test "versions looks past the first batch of commits" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let first = save(t, "note.md", "one\n")?
+        let tree = git_in(t.root, ["rev-parse", "HEAD^{tree}"])?.trim()
+        let head = first.clone()
+        for _ in 0..(FIRST_BATCH + 5) {
+            head = git_in(t.root, ["commit-tree", tree.clone(), "-p", head.clone(), "-m", "Empty"])?.trim()
+        }
+        let _ = git_in(t.root, ["update-ref", "HEAD", head.clone()])?
+        let all = t.versions("note.md", 10)?
+        assert all.len() == 1
+        assert all[0].id == first
+    }
+}
+
+test "a deleted and re-created note keeps its whole history" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let _ = save(t, "note.md", "old\n")?
+        let _ = git_in(t.root, ["rm", "--quiet", "note.md"])?
+        let _ = git_in(t.root, ["commit", "--quiet", "-m", "Delete note.md"])?
+        let deleted = git_in(t.root, ["rev-parse", "HEAD"])?.trim()
+        let again = save(t, "note.md", "new\n")?
+
+        assert messages(t.versions("note.md", 10)?) == "Create note.md|Delete note.md|Create note.md"
+        assert marks(t.changes_in(again, "note.md")?) == "+new"
+        assert marks(t.changes_in(deleted, "note.md")?) == "-old"
+        assert text_failure(t, deleted, "note.md") == "the note does not exist in this version"
+    }
+}
+
+test "a merge is a version only when it changed the note itself" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let _ = save(t, "note.md", "base\n")?
+
+        // A clean merge brings in the side branch's text unchanged.
+        let _ = git_in(t.root, ["checkout", "--quiet", "-b", "side"])?
+        let side = save(t, "note.md", "side\n")?
+        let _ = git_in(t.root, ["checkout", "--quiet", "main"])?
+        let _ = save(t, "other.md", "other\n")?
+        let _ = git_in(t.root, ["merge", "--quiet", "--no-ff", "-m", "Merge side", "side"])?
+        let clean = git_in(t.root, ["rev-parse", "HEAD"])?.trim()
+        let all = t.versions("note.md", 10)?
+        assert all.len() == 2
+        assert all[0].id == side
+        assert t.text_at(clean, "note.md")? == "side\n"
+        assert marks(t.changes_in(clean, "note.md")?) == "-base|+side"
+
+        // While a merge is open, git cannot commit one file alone.
+        let _ = git_in(t.root, ["checkout", "--quiet", "side"])?
+        let _ = save(t, "side.md", "side\n")?
+        let _ = git_in(t.root, ["checkout", "--quiet", "main"])?
+        let _ = git_in(t.root, ["merge", "--quiet", "--no-ff", "--no-commit", "side"])?
+        put(t, "note.md", "merged by hand\n")?
+        assert commit_failure(t, "note.md").contains("merge")
+        let _ = git_in(t.root, ["commit", "--quiet", "-a", "-m", "Merge by hand"])?
+        let merged = t.versions("note.md", 10)?
+        assert merged.len() == 3
+        assert merged[0].message == "Merge by hand"
+        assert marks(t.changes_in(merged[0].id, "note.md")?) == "-side|+merged by hand"
+    }
+}
+
+test "text_at explains a bad id and text that is not UTF-8" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        std.sys.Fs.write(std.path.join(t.root, "latin1.md"), b"caf\xe9\n")?
+        let id = commit_new(t, "latin1.md")?
+        assert text_failure(t, id, "latin1.md") == "this version is not valid UTF-8 text"
+        assert text_failure(t, "main", "latin1.md") == "this is not a version id"
+        let unknown = std.text.repeat("1", 40)
+        assert text_failure(t, unknown, "latin1.md") == "this version is missing from the repository"
+    }
+}
