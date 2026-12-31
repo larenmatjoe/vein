@@ -219,6 +219,7 @@ dev                  runs a command with everything Blood needs
 blood-env.nix        what that is, for Nix
 package.blood        packages Vein uses, and what each may do
 package.lock         their exact versions
+LICENSE              MIT
 src/
   main.blood         starts the program
   core/              notes, links, search, git and PDF
@@ -247,3 +248,7 @@ make a PDF fail.
 | [tech.md](docs/tech.md) | The tools it uses, and why |
 | [tasks.md](docs/tasks.md) | What is done and what is left |
 | [progress.md](docs/progress.md) | What happened so far |
+
+## License
+
+[MIT](LICENSE)
