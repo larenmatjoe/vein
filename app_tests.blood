@@ -215,3 +215,92 @@ test "drawing works in very small terminals" {
         let _ = app.draw { mut v => a.draw(mut v) }
     }
 }
+
+// --- Links ---
+
+/// `/v` with notes that link to each other.
+fn linked() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/v/start.md", "go [[blood#Use]] or [[todo]] or [[new/idea]] or [[#End]]\n\n# End\n")?
+    put("/v/blood.md", "# Blood\n\n## Use\n\nback to [[start]]\n")?
+    put("/v/home/todo.md", "home\n")?
+    put("/v/work/todo.md", "also [[Start|the start]]\n")?
+    let a = App.new(vein.vault.Vault.open("/v")?)
+    a.index_links()
+    a
+}
+
+fn follow_at(mut a: App, text: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    a.editor.go_to(a.editor.text().to_owned().find(text) ?? 0)
+    let _ = ctrl_key(mut a, 'o')
+}
+
+test "following a link opens the note at its heading" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        pick(mut a, "start")
+        follow_at(mut a, "blood")
+        assert a.open == "blood.md"
+        assert a.editor.caret() == 9
+        pick(mut a, "start")
+        follow_at(mut a, "#End")
+        assert a.open == "start.md"
+        assert a.editor.caret() == a.editor.text().to_owned().find("# End")?
+        a.editor.go_to(0)
+        ctrl_key(mut a, 'o')
+        assert screen(mut a).contains("Put the cursor on a [[link]] first")
+    }
+}
+
+test "a link with several notes asks which one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        pick(mut a, "start")
+        follow_at(mut a, "todo")
+        assert screen(mut a).contains("Which note?")
+        press(mut a, terminal.KEY_DOWN, 0)
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.open == "work/todo.md"
+    }
+}
+
+test "a link to a missing note offers to make it, also with unsaved changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        pick(mut a, "start")
+        follow_at(mut a, "new/idea")
+        assert screen(mut a).contains("no note called \"new/idea\"")
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert !std.sys.Fs.exists("/v/new/idea.md")?
+        // Typed at the start: inside the link it would change the name.
+        a.editor.go_to(0)
+        typed(mut a, "x")
+        follow_at(mut a, "new/idea")
+        press(mut a, 'y', 0)
+        assert std.sys.Fs.exists("/v/new/idea.md")?
+        assert a.open == "start.md"
+        press(mut a, 's', 0)
+        assert a.open == "new/idea.md"
+        assert a.backlinks.len() == 1
+    }
+}
+
+test "backlinks show, open, and follow what is saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        pick(mut a, "start")
+        let shown = screen(mut a)
+        assert shown.contains("Backlinks (2)") && shown.contains("blood.md  back to [[start]]")
+        ctrl_key(mut a, 'b')
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.open == "blood.md"
+        assert a.editor.caret() == 17
+        // Taking the link out and saving removes the backlink.
+        a.editor.replace_all("# Blood\n")
+        ctrl_key(mut a, 's')
+        pick(mut a, "start")
+        assert a.backlinks.len() == 1
+        ctrl_key(mut a, 'b')
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.focus is .Editor
+    }
+}

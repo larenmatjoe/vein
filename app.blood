@@ -6,11 +6,15 @@ namespace vein.app
 pub enum Msg { Noop }
 
 @derive(Copy, Eq)
-pub enum Focus { Tree, Editor }
+pub enum Focus { Tree, Editor, Backlinks }
+
+/// Where to put the cursor in a note.
+@derive(Eq)
+pub enum At { Start, Heading { text: str }, Line { text: str }, Offset { byte: u64 } }
 
 /// What the user was about to do when a question came up.
 @derive(Eq)
-pub enum Next { Stay, Quit, Open { path: str } }
+pub enum Next { Stay, Quit, Open { path: str, at: At } }
 
 /// A box over the main screen that takes all keys.
 pub enum Modal {
@@ -24,6 +28,10 @@ pub enum Modal {
     DiskChanged { next: Next }
     /// The vault is not in a git repository.
     AskInit
+    /// Several notes have the name a link uses. They are in `picks`.
+    Choose { at: At }
+    /// A link names a note that does not exist.
+    MakeNote { name: str }
 }
 
 /// Whether saves are recorded in git.
@@ -54,6 +62,10 @@ pub struct App {
     priv input: tui.TextInputState
     priv picks: Vec<str>
     priv picked: u64
+    priv links: vein.links.LinkIndex
+    /// The lines in other notes that link to the open one.
+    pub backlinks: Vec<vein.links.Backlink>
+    priv backlink: u64
 }
 
 const MAX_PICKS: u64 = 10
@@ -65,6 +77,7 @@ pub fn App.new(move vault: vein.vault.Vault) -> App {
         editor: vein.editor.Editor.new(""), status: status, closed: Set.new(), rows: [], selected: 0,
         tracking: .Off { reason: "changes are not tracked" }, timeline: vein.timeline.Timeline.empty(),
         in_history: false, tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
+        links: vein.links.LinkIndex.new(), backlinks: [], backlink: 0,
     }
     a.rows = tree_rows(a.vault.notes, a.closed)
     a
@@ -161,7 +174,7 @@ priv fn App.tree_key(mut a: App, code: u32) needs { std.sys.Fs } {
         }
         a.list_changed()
     } else if code == terminal.KEY_ENTER {
-        let _ = a.leave(Next.Open { path: row.path })
+        let _ = a.leave(Next.Open { path: row.path, at: .Start })
     }
 }
 
@@ -187,12 +200,14 @@ priv fn App.load(mut a: App, path: str) needs { std.sys.Fs } {
     a.focus = .Editor
     a.status = ""
     a.reveal(path)
+    a.relink()
 }
 
 /// Does `next`, asking first if there are unsaved changes.
 priv fn App.leave(mut a: App, move next: Next) -> tui.Action needs { std.sys.Fs } {
-    if next is .Open { path } && path == a.open {
+    if next is .Open { path, at } && path == a.open {
         a.focus = .Editor
+        a.jump(at)
         return .Redraw
     }
     if a.is_unsaved() {
@@ -207,8 +222,9 @@ priv fn App.go(mut a: App, move next: Next) -> tui.Action needs { std.sys.Fs } {
     match move next {
         .Stay => .Redraw
         .Quit => .Quit
-        .Open { path } => {
+        .Open { path, at } => {
             a.load(path)
+            if a.open == path { a.jump(at) }
             .Redraw
         }
     }
@@ -257,6 +273,7 @@ priv fn App.save(
         .Saved | .Unchanged => {
             a.loaded = text
             a.list_changed()
+            a.relink()
             let (message, recorded) = a.commit()
             a.status = message.clone()
             // Stay, so the reason can be read. The text is saved, so quitting again works.
@@ -333,6 +350,96 @@ priv fn App.restore(mut a: App, t: vein.history.Tracker) needs { std.sys.Fs } {
     a.status = "Restored. Ctrl+S keeps it, Ctrl+Z takes it back."
 }
 
+// --- Links -------------------------------------------------------------------------------------
+
+/// Reads the links of every note. Notes that cannot be read are left out.
+pub fn App.index_links(mut a: App) needs { std.sys.Fs } {
+    for path in a.vault.notes {
+        a.links.update(path, a.vault.read(path) ?? "")
+    }
+}
+
+/// Updates the links of the open note, and what links to it.
+priv fn App.relink(mut a: App) {
+    a.links.update(a.open, a.loaded)
+    a.backlinks = [b.clone() for b in a.links.backlinks(a.open, a.vault.notes) if b.from != a.open]
+    a.backlink = 0
+}
+
+priv fn App.jump(mut a: App, at: At) {
+    let text = a.editor.text().to_owned()
+    match at {
+        .Start => ()
+        .Offset { byte } => a.editor.go_to(byte)
+        .Line { text: line } => a.editor.go_to(text.find(line) ?? 0)
+        .Heading { text: heading } => {
+            if heading.is_empty() { return }
+            if vein.links.heading_offset(text, heading) is .Some(i) {
+                a.editor.go_to(i)
+            } else {
+                a.status = "There is no heading \"$heading\" here"
+            }
+        }
+    }
+}
+
+/// Goes to the note named by the link under the cursor, or just before it.
+priv fn App.follow(mut a: App) -> tui.Action needs { std.sys.Fs } {
+    let text = a.editor.text().to_owned()
+    let caret = a.editor.caret()
+    let found = vein.links.link_at(text, caret)
+    if found is .None && caret > 0 { found = vein.links.link_at(text, caret - 1) }
+    let .Some(link) = found else {
+        a.status = "Put the cursor on a [[link]] first"
+        return .Redraw
+    }
+    let at = At.Heading { text: link.heading.clone() }
+    if link.target.is_empty() {
+        a.jump(at)
+        return .Redraw
+    }
+    let resolved = vein.links.resolve(link.target, a.vault.notes)
+    match move resolved {
+        .One { path } => a.leave(Next.Open { path: path, at: at })
+        .Many { paths } => {
+            a.picks = paths
+            a.picked = 0
+            a.modal = .Choose { at: at }
+            .Redraw
+        }
+        .Missing => {
+            a.modal = .MakeNote { name: link.target.clone() }
+            .Redraw
+        }
+    }
+}
+
+priv fn App.backlinks_key(mut a: App, code: u32) -> tui.Action needs { std.sys.Fs } {
+    if code == terminal.KEY_ESCAPE || a.backlinks.is_empty() {
+        a.focus = .Editor
+    } else if code == terminal.KEY_UP {
+        if a.backlink > 0 { a.backlink -= 1 }
+    } else if code == terminal.KEY_DOWN {
+        a.backlink = std.num.min(a.backlink + 1, a.backlinks.len() - 1)
+    } else if code == terminal.KEY_ENTER {
+        let b = a.backlinks[a.backlink].clone()
+        return a.leave(Next.Open { path: b.from, at: .Line { text: b.line } })
+    }
+    .Redraw
+}
+
+/// Moves the choice in a list of notes. Returns the chosen path on Enter.
+priv fn App.pick_key(mut a: App, code: u32) -> Option<str> {
+    if code == terminal.KEY_UP {
+        if a.picked > 0 { a.picked -= 1 }
+    } else if code == terminal.KEY_DOWN {
+        if a.picked + 1 < a.picks.len() { a.picked += 1 }
+    } else if code == terminal.KEY_ENTER && !a.picks.is_empty() {
+        return .Some(a.picks[a.picked].clone())
+    }
+    .None
+}
+
 // --- Boxes -------------------------------------------------------------------------------------
 
 priv fn App.show_pick(mut a: App) needs { std.sys.Fs } {
@@ -348,9 +455,9 @@ priv fn App.update_picks(mut a: App) {
     a.picked = 0
 }
 
-priv fn App.create(mut a: App) -> tui.Action needs { std.sys.Fs } {
+priv fn App.create(mut a: App, input: str) -> tui.Action needs { std.sys.Fs } {
     let path: str = try {
-        let name = vein.vault.normalize_name(a.input.text())?
+        let name = vein.vault.normalize_name(input)?
         a.vault.create(name)?
         name
     } catch {
@@ -369,7 +476,7 @@ priv fn App.create(mut a: App) -> tui.Action needs { std.sys.Fs } {
     }
     a.modal = .None
     a.reveal(path)
-    a.leave(Next.Open { path: path })
+    a.leave(Next.Open { path: path, at: .Start })
 }
 
 /// Throws away the edits, so that `next` finds nothing unsaved.
@@ -430,23 +537,28 @@ priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action n
         }
         .Pick => {
             a.modal = .Pick
-            if code == terminal.KEY_UP {
-                if a.picked > 0 { a.picked -= 1 }
-            } else if code == terminal.KEY_DOWN {
-                if a.picked + 1 < a.picks.len() { a.picked += 1 }
-            } else if code == terminal.KEY_ENTER {
-                if a.picks.is_empty() { return .None }
+            if a.pick_key(code) is .Some(path) {
                 a.modal = .None
-                let path = a.picks[a.picked].clone()
-                return a.leave(Next.Open { path: path })
-            } else if a.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Changed {
+                return a.leave(Next.Open { path: path.clone(), at: .Start })
+            }
+            if a.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Changed {
                 a.update_picks()
             }
             .Redraw
         }
+        .Choose { at } => {
+            if a.pick_key(code) is .Some(path) { return a.leave(Next.Open { path: path.clone(), at: at }) }
+            a.modal = .Choose { at: at }
+            .Redraw
+        }
+        .MakeNote { name } => {
+            if code == 'y' || code == 'Y' || code == terminal.KEY_ENTER { return a.create(name) }
+            a.modal = .MakeNote { name: name }
+            .None
+        }
         .NewNote => {
             a.modal = .NewNote
-            if code == terminal.KEY_ENTER { return a.create() }
+            if code == terminal.KEY_ENTER { return a.create(a.input.text()) }
             let _ = a.input.handle_key(tui.KeyEvent { code, mods, kind })
             .Redraw
         }
@@ -493,7 +605,13 @@ pub fn App.event(
         a.modal = .NewNote
         return .Redraw
     }
+    if ctrl(ev, 'b') {
+        if a.backlinks.is_empty() { a.status = "No other note links here" } else { a.focus = .Backlinks }
+        return .Redraw
+    }
+    if a.focus is .Backlinks { return a.backlinks_key(code) }
     if a.focus is .Editor {
+        if ctrl(ev, 'o') { return a.follow() }
         if code == terminal.KEY_ESCAPE {
             a.focus = .Tree
             return .Redraw
@@ -558,7 +676,11 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
                     v.text("Choose a note, or press Ctrl+N for a new one.", foreground: quiet)
                 } else {
                     let active = a.focus is .Editor && a.modal is .None
-                    a.editor.draw(mut v, edit_cols, rows, active)
+                    let below = a.backlink_rows(rows)
+                    v.col(width: .Fill, height: .fixed(rows - below), clip: true) { mut v =>
+                        a.editor.draw(mut v, edit_cols, rows - below, active)
+                    }
+                    if below > 0 { a.draw_backlinks(mut v, below) }
                 }
             }
         }
@@ -573,6 +695,24 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             if message.str_width() + 2 + KEYS.str_width() <= v.cols.to_u64() { v.text(KEYS, foreground: quiet) }
         }
         a.draw_modal(mut v)
+    }
+}
+
+/// Rows for the backlinks and their title: none without backlinks or in a small terminal.
+priv fn App.backlink_rows(a: App, rows: u16) -> u16 {
+    if a.backlinks.is_empty() || rows < 10 { return 0 }
+    std.num.min(a.backlinks.len(), (rows / 4).to_u64()).to_u16() + 1
+}
+
+priv fn App.draw_backlinks(a: App, mut v: tui.View<Msg>, rows: u16) {
+    v.col(width: .Fill, height: .fixed(rows), clip: true) { mut v =>
+        v.text("Backlinks (${a.backlinks.len()})   ^B to choose", foreground: v.theme.quiet.foreground)
+        let shown = (rows - 1).to_u64()
+        let first = if a.backlink >= shown { a.backlink + 1 - shown } else { 0 }
+        for i in first..std.num.min(first + shown, a.backlinks.len()) {
+            let b = a.backlinks[i]
+            v.text_untrusted("${b.from}  ${b.line}", width: .Fill, reverse: a.focus is .Backlinks && i == a.backlink)
+        }
     }
 }
 
@@ -612,6 +752,16 @@ priv fn App.draw_modal(mut a: App, mut v: tui.View<Msg>) {
             }
             if a.picks.is_empty() { v.text("No note matches", foreground: quiet) }
             v.text("Enter open   Esc cancel", foreground: quiet)
+        }
+        .Choose { .. } => tui.kit.modal(mut v, "choose", "Which note?", width: width) { mut v =>
+            for i in 0..a.picks.len() {
+                v.text_untrusted(a.picks[i], width: .Fill, reverse: i == a.picked)
+            }
+            v.text("Enter open   Esc cancel", foreground: quiet)
+        }
+        .MakeNote { name } => tui.kit.modal(mut v, "make", "Make this note?", width: width) { mut v =>
+            v.text_untrusted("There is no note called \"$name\" yet.", wrap: true, width: .Fill)
+            v.text("Y create it   Esc cancel", bold: true)
         }
         .NewNote => tui.kit.modal(mut v, "new", "New note", width: width) { mut v =>
             v.text_untrusted("> ${a.input.text()}▏")

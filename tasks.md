@@ -40,9 +40,9 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 
 - [x] 3.1 `links`: find wiki links, ignoring code
 - [x] 3.2 `links`: resolve names, paths, headings and duplicates
-- [ ] 3.3 Backlink index, updated on save (index done, not connected yet)
-- [ ] 3.4 Backlinks pane
-- [ ] 3.5 Follow the link under the cursor; offer to create missing notes
+- [x] 3.3 Backlink index, updated on save
+- [x] 3.4 Backlinks pane
+- [x] 3.5 Follow the link under the cursor; offer to create missing notes
 - [ ] 3.6 Full-text search (module done, no screen yet)
 - [ ] 3.7 Markdown preview
 
