@@ -16,4 +16,4 @@ Task status lives in [tasks.md](tasks.md); each finished task gets its own commi
   supports using the `git` program for writes.
 
 **Repository**
-- Commits use the placeholder identity `laren <laren@localhost>`, set for this repository only.
+- The first two commits use a placeholder identity (`laren@localhost`). Later ones use the address Laren chose, set for this repository only.
