@@ -115,3 +115,23 @@ still opens the vault, with tracking off and the status bar saying so.
   commit; history is never rewritten.
 - History follows a note through renames.
 - Vein never pushes, pulls, resets, or switches branches.
+
+### Tasks (`Ctrl+K`)
+- A task is a Markdown list item `- [ ]` (or `*`, `+`, `1.`) outside code. `[x]` and `[X]` are done.
+- A due date is `due:2027-01-05`, or `📅 2027-01-05` as the Obsidian Tasks plugin writes it.
+- Open tasks are grouped: overdue, today, later, no date. Done ones are hidden until asked for.
+- Ticking changes only that one character of the note, and is one commit. Nothing is written if the
+  line is not what the list shows, or if the note is open with unsaved changes.
+
+### PDF export (`P` in the preview)
+- Uses the installed `typst` program; without it, Vein says so.
+- Exports the text in the editor to a PDF beside the note, with the same name. Asks before
+  replacing a file. Vein never commits the PDF.
+- Text in a note can never act as Typst code. Nothing is downloaded.
+
+### More from git (from the history screen, `Ctrl+G`)
+- `A` all notes: recent changes in the vault, deleted notes, and "on this day" in earlier years.
+  `Ctrl+G` opens this directly when no note is open.
+- Restoring a deleted note never replaces an existing one, and is one commit.
+- `L` line dates: when each line was last changed.
+- `N` names a version. Names are git tags under `vein/`; Vein never pushes them.

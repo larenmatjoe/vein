@@ -5,7 +5,7 @@ pkgs.buildFHSEnv {
   name = "blood-env";
   targetPkgs = p: with p; [
     clang_19 lld llvmPackages_19.bintools glibc glibc.dev zlib stdenv.cc.cc.lib
-    curl git gnutar gzip coreutils gnugrep gawk findutils
+    curl git typst gnutar gzip coreutils gnugrep gawk findutils
   ];
   runScript = "bash";
 }

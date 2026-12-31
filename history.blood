@@ -3,8 +3,8 @@
 namespace vein.history
 
 /// Limits for one git call. A commit may run the user's hooks, so it gets longer.
-priv const READ_LIMIT_NS: u64 = 10_000_000_000
-priv const WRITE_LIMIT_NS: u64 = 30_000_000_000
+pub const READ_LIMIT_NS: u64 = 10_000_000_000
+pub const WRITE_LIMIT_NS: u64 = 30_000_000_000
 
 /// Longest text from git that goes into a reason, in bytes.
 priv const MAX_REASON: u64 = 100
@@ -115,7 +115,7 @@ priv fn run_git(
 }
 
 /// Like `run_git`, but any exit code except 0 is a failure. Returns what git printed.
-priv fn git_ok(
+pub fn git_ok(
     dir: str, words: Vec<str>, limit_ns: u64,
 ) -> str needs { std.sys.Env, std.sys.Process } fails { GitFailed } {
     let out: std.sys.Output = try { run_git(dir, words, limit_ns)? } catch {
@@ -179,7 +179,7 @@ priv fn last_line(text: str) -> str {
 }
 
 /// Makes text from git safe to show in one line of the terminal.
-priv fn shorten(text: str) -> str {
+pub fn shorten(text: str) -> str {
     let shown = std.text.escape_term_hazards(text.trim())
     if shown.len() <= MAX_REASON { return shown }
     let cut = shown[0..shown.floor_char_boundary(MAX_REASON)].clone()
@@ -218,7 +218,7 @@ priv fn locate(vault_root: str) -> Located needs { std.sys.Env, std.sys.Process 
     .Found(Tracker { root: without_end(top.stdout, "\n"), prefix: without_end(folder, "/") })
 }
 
-priv fn without_end(text: str, end: str) -> str { text.strip_suffix(end) ?? text.clone() }
+pub fn without_end(text: str, end: str) -> str { text.strip_suffix(end) ?? text.clone() }
 
 /// Finds the repository that holds the vault. `NoRepo` also covers a repository git refuses to
 /// use; `init` then says what is wrong instead of creating a second one inside it.
@@ -255,7 +255,7 @@ pub fn init(vault_root: str) -> Tracker needs { std.sys.Env, std.sys.Process } f
 // --- Saving ------------------------------------------------------------------------------------
 
 /// A note's path relative to the repository root.
-fn Tracker.in_repo(t: Tracker, path: str) -> str {
+pub fn Tracker.in_repo(t: Tracker, path: str) -> str {
     if t.prefix.is_empty() { return std.path.normalize(path) }
     std.path.normalize(std.path.join(t.prefix, path))
 }

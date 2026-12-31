@@ -55,6 +55,13 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 - [x] 4.5 Link autocomplete after `[[`
 - [x] 4.6 Help screen and README
 
-## Phase 5: To be chosen
+## Phase 5: Tasks, PDF export, more from git
 
-The desktop window was dropped. Options are in [research.md](research.md).
+- [ ] 5.1 Tasks: find every `- [ ]` in the vault, group by date, tick one as a commit
+- [ ] 5.2 Export a note to PDF with the `typst` program
+- [ ] 5.3 Vault history: recent changes, deleted notes (with restore), on this day
+- [ ] 5.4 Line dates: when each line of a note was last changed
+- [ ] 5.5 Named versions
+- [ ] 5.6 Connect all of it to the app, with keys, help and README
+
+More options are in [research.md](research.md).
