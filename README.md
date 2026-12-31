@@ -1,68 +1,186 @@
 # Vein
 
-A note-taking app for the terminal, in the spirit of Obsidian, written in
-[Blood](https://github.com/anomalyco/blood). Notes are plain Markdown files in a folder, linked
-with `[[wiki links]]`, and every save is a git commit you can look back at.
+A note-taking app for the terminal, in the spirit of Obsidian, with git built in.
 
-## Build and run
+- Notes are plain Markdown files in a normal folder. No database, no lock-in.
+- Every save is recorded in git, so you can look back, compare, restore and undelete.
+- `[[links]]` connect notes, and each note shows which others link to it.
+- Tasks from all notes on one screen, tags, daily notes, full-text search, preview and PDF export.
 
-On NixOS, with the Blood 0.0.28 toolchain in `~/.blood`:
+Vein is written in [Blood](https://github.com/anomalyco/blood), a young language that is still changing,
+so this project uses exactly version 0.0.28.
 
-```sh
-./dev blood build vein.main -o build/vein
-build/vein ~/notes
+```
+vein             ideas/blood.md ●
+▾ ideas         │ # Blood
+    blood       │
+    editor      │ A systems language. See [[editor]] for the first project.
+▸ journal       │
+  readme        │ - [ ] read the guide due:2027-01-05
+                │
+                │ Backlinks (1)   ^B to choose
+                │ readme.md  started learning [[blood]]
+Saved as version 8fdcb05     F1 help  ^S save  ^P open  ^F find  ^E view  ^G history  ^Q quit
 ```
 
-The first build downloads Clang. [tech.md](tech.md) explains the setup, and what to do on a slow
-connection.
+## Installation
 
-To record versions, git needs your name and email. If it has none, Vein asks when it starts and sets
-them for that notes folder only. To set them for everything you use git for:
+### What you need
+
+| | For | How to get it |
+|---|---|---|
+| Linux, x86-64 | | Tried on NixOS only. Blood also supports arm64 and macOS |
+| Blood 0.0.28 | Building | `curl -fsSL https://blood-lang.org/install.sh \| sh`. Blood fetches the version this project asks for |
+| [Nix](https://nixos.org), or Clang 16 or newer | Building | With Nix, `./dev` gets Clang by itself. This is the only way on NixOS |
+| git | Recording versions | Your system's packages |
+| [Typst](https://typst.app) | PDF export (optional) | Your system's packages. On NixOS, add `typst` |
+
+Without git, Vein still edits and saves notes, but keeps no versions.
+
+### Install
+
+In the project folder:
 
 ```sh
-git config --global user.name "Your Name"
-git config --global user.email "you@example.com"
+./install.sh
 ```
 
-Without them notes are still saved, but no versions are recorded.
+This builds Vein and puts it in `~/.local/bin`. Use `./install.sh FOLDER` for another place. The first
+build downloads what it needs, which can take long on a slow connection. If fetching Blood's packages
+times out, see [docs/tech.md](docs/tech.md#slow-connections).
 
-## Keys
+On NixOS, keep the project folder: its `.blood-env` link stops Nix from cleaning up libraries that the
+installed program uses.
+
+**To update,** get the new code and run `./install.sh` again. **To remove Vein,** delete
+`~/.local/bin/vein`. Your notes are not touched.
+
+## Running
+
+```sh
+vein ~/notes     # open a folder of notes
+vein             # open the current folder
+vein --help
+```
+
+The folder must exist. The first time, Vein may ask two things:
+
+1. **Track changes with git?** `Y` creates a git repository in the folder. `N` goes on without versions.
+2. **Your name and email,** if git does not have them. They are set for this folder only.
+
+## Usage
+
+### First steps
+
+1. `Ctrl+N`, type `ideas/first`, `Enter`. This makes the note `ideas/first.md`.
+2. Write something. Type `[[` to link to another note, and choose it with the arrows and `Enter`.
+3. `Ctrl+S` saves the note and records a version.
+4. `Ctrl+G` shows its versions. Choose one with the arrows; `R` puts it back into the editor.
+5. `Ctrl+Q` quits. Vein asks first if something is not saved.
+
+`F1` shows all keys.
+
+### Keys
+
+**Notes**
 
 | Key | Action |
 |---|---|
+| `Ctrl+N` / `Ctrl+D` | New note / today's note, `journal/YYYY-MM-DD.md` |
+| `Ctrl+P` | Open a note by part of its name |
 | `Ctrl+S` | Save, and record a version |
-| `Ctrl+G` | History: compare and restore versions. There: `N` names a version, `L` shows when each line last changed, `A` shows all notes |
-| `Ctrl+E` | Preview. There: `P` makes a PDF |
-| `Ctrl+K` | Tasks: every `- [ ]` in your notes. `Space` ticks one |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
-| `[[` | Start a link; arrows choose a note, `Enter` accepts |
-| `Ctrl+O` | Follow the link under the cursor |
-| `Ctrl+B` | Choose a note that links here |
-| `Ctrl+P` | Open a note by name |
-| `Ctrl+F` | Search the text of all notes |
-| `Ctrl+T` | Find notes by `#tag` |
-| `Ctrl+N` / `Ctrl+D` | New note / today's note |
 | `Ctrl+R` | Rename a note, and the links to it |
 | `Delete` | Delete the note selected in the list |
 | `Tab` / `Esc` | From the list to the note / back |
-| `F1` | Help |
 | `Ctrl+Q` | Quit |
 
-## Good to know
+**Finding your way**
+
+| Key | Action |
+|---|---|
+| `[[` | Start a link |
+| `Ctrl+O` | Follow the link under the cursor, or make the note it names |
+| `Ctrl+B` | Choose a note that links here |
+| `Ctrl+F` | Search the text of all notes |
+| `Ctrl+T` | Find notes by `#tag` |
+
+**Tasks** (`Ctrl+K`): every `- [ ]` in your notes, grouped by overdue, today, later and no date
+
+| Key | Action |
+|---|---|
+| `Space` | Tick the task, or untick it, in its note |
+| `Enter` | Open the note at the task |
+| `A` | Show or hide done tasks |
+
+Give a task a date with `- [ ] pay rent due:2027-01-05`, or `📅 2027-01-05` as in Obsidian Tasks.
+
+**Preview** (`Ctrl+E`): `P` makes a PDF beside the note
+
+**History** (`Ctrl+G`)
+
+| Key | Action |
+|---|---|
+| `Enter` | Whole text, or only the changes |
+| `R` | Put this version back into the editor. `Ctrl+S` keeps it |
+| `N` | Name this version, for example "sent to editor" |
+| `L` | When each line last changed |
+| `A` | All notes: `1` recent changes, `2` deleted notes, `3` this day in earlier years |
+
+To bring back a deleted note: `Ctrl+G`, `A`, `2`, choose it, `R`.
+
+### Good to know
 
 - Vein commits only the notes it changes. It never pushes, pulls or rewrites history.
-- To bring back a deleted note: `Ctrl+G`, `A` (not needed when no note is open), `2`, then `R`.
-- A task can have a due date: `- [ ] pay rent due:2027-01-05`, or `📅 2027-01-05`.
-- PDFs need the [Typst](https://typst.app) program. On NixOS, add `typst` to your packages. The PDF
-  goes beside the note, and Vein does not commit it.
+- PDFs are not committed.
 - Version names are git tags under `vein/`. Vein never pushes them, but `git push --tags` would.
-- Changes made by other programs to links show up after a restart.
+- Folders cannot be renamed or deleted in Vein.
+- When another program changes the links in your notes, backlinks show that after a restart.
+
+### If something goes wrong
+
+| Message | What to do |
+|---|---|
+| `git does not know your name and email` | Start Vein again and answer the two questions |
+| `typst is not installed` | Install Typst. Everything else works without it |
+| `the repository is locked` | Another git command is running. Save again when it is done |
+| `The file changed` | Another program changed the note. Choose which text to keep |
+
+## Project layout
+
+```
+README.md
+install.sh           builds and installs Vein
+dev                  runs a command with everything Blood needs
+blood-env.nix        what that is, for Nix
+package.blood        packages Vein uses, and what each may do
+package.lock         their exact versions
+src/
+  main.blood         starts the program
+  core/              notes, links, search, git and PDF
+  screens/           the app, the editor and every other screen
+docs/                see below
+build/               the built program (not in git)
+```
+
+The tests of `name.blood` are in `name_tests.blood` beside it.
 
 ## Development
 
 ```sh
-./dev blood test
+./dev blood test                              # run all tests
+./dev blood check                             # only check the types
+./dev blood build vein.main -o build/vein     # build without installing
 ```
 
-[spec.md](spec.md) says what Vein does, [architecture.md](architecture.md) how it is built,
-[tasks.md](tasks.md) what is left, and [progress.md](progress.md) what happened so far.
+The tests need git and Typst. `./dev` provides both when you have Nix.
+
+| Document | What is in it |
+|---|---|
+| [spec.md](docs/spec.md) | What Vein does, in detail |
+| [architecture.md](docs/architecture.md) | How it is built |
+| [tech.md](docs/tech.md) | The tools it uses, and why |
+| [plan.md](docs/plan.md) | Goals and phases |
+| [tasks.md](docs/tasks.md) | What is done and what is left |
+| [progress.md](docs/progress.md) | What happened so far |
+| [research.md](docs/research.md) | Ideas for what to add |

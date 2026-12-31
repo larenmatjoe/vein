@@ -3,6 +3,11 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2026-12-31: Files arranged in folders
+
+Source is in `src/core` and `src/screens`, documents in `docs`. No module was renamed. `install.sh`
+builds Vein and puts it in `~/.local/bin`. The README now covers installing, running and using it.
+
 ## 2026-12-31: Vein asks for the git name and email
 
 Without them no version was recorded, and only a message after saving said so. Vein now asks on

@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# Run a command inside the Blood build environment, e.g. ./dev blood test
+# Run a command with what Blood needs to build, e.g. ./dev blood test
+# With Nix this is a ready-made environment. Without Nix, Clang and Typst must be installed.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-[ -e "$here/.blood-env" ] || nix-build "$here/blood-env.nix" -o "$here/.blood-env" >&2
 export PATH="$HOME/.blood/bin:$PATH"
+if ! command -v blood >/dev/null; then
+  echo "dev: Blood is not installed; see README.md" >&2
+  exit 1
+fi
 # On slow connections Blood's own package download times out; use a local copy if there is one.
 packages="$HOME/.cache/vein/blood-v0.0.28"
 if [ -z "${BLOOD_PKG_OFFICIAL_REPO:-}" ] && [ -d "$packages" ]; then
   export BLOOD_PKG_OFFICIAL_REPO="$packages"
 fi
+command -v nix-build >/dev/null || exec "$@"
+[ -e "$here/.blood-env" ] || nix-build "$here/blood-env.nix" -o "$here/.blood-env" >&2
 exec "$here/.blood-env/bin/blood-env" -c '"$@"' _ "$@"

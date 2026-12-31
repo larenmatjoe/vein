@@ -16,6 +16,15 @@ The core knows nothing about the screen. The terminal app is a front end over it
                            git program (write)
 ```
 
+## Files
+
+`src/core/` holds what works without a screen, `src/screens/` what is drawn. Folders do not change
+module names: `src/core/vault.blood` is `vein.vault`. Tests are beside the file they test, as Blood's
+style guide asks. The app has two test files: `app_tests` uses files in memory, `app_git_tests` real git.
+
+One exception to the rule above: `vein.export` is in `core` but uses the Markdown preparation in
+`vein.preview`, so that both treat links and front matter alike.
+
 ## Modules
 
 | Module | Responsibility | Touches |
