@@ -27,14 +27,14 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 
 ## Phase 2: Git tracking
 
-- [ ] 2.1 `history`: detect a repository; offer to create one (module done, prompt not yet)
+- [x] 2.1 `history`: detect a repository; offer to create one
 - [x] 2.2 `history`: commit a single note, leaving other changes alone
-- [ ] 2.3 Commit on save; show result or error in the status bar
-- [ ] 2.4 Handle failures: git missing, no name/email set, timeout
+- [x] 2.3 Commit on save; show result or error in the status bar
+- [x] 2.4 Handle failures: git missing, no name/email set, timeout
 - [x] 2.5 `history`: list versions of a note
-- [ ] 2.6 History screen with changes for the selected version
-- [ ] 2.7 View a full old version
-- [ ] 2.8 Restore an old version into the editor
+- [x] 2.6 History screen with changes for the selected version
+- [x] 2.7 View a full old version
+- [x] 2.8 Restore an old version into the editor
 
 ## Phase 3: Linking
 

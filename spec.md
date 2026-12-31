@@ -79,9 +79,12 @@ still opens the vault, with tracking off and the status bar saying so.
 
 ### Git
 - Saving writes the file first, then commits only that file.
+- If git has not recorded what is in the file yet, because it was written outside Vein, that text
+  is committed first. A save never replaces text that is not in the history.
 - Saving an unchanged note creates no commit.
 - Anything else staged or modified in the repository is left alone.
-- If the commit fails, the note is still saved and the status bar shows the reason.
+- If the commit fails, the note is still saved and the status bar shows the reason. When quitting,
+  Vein stays open so the reason can be read; quitting again works.
 - Restoring puts the old text into the editor as an unsaved change. Saving it adds a new
   commit; history is never rewritten.
 - Vein never pushes, pulls, resets, or switches branches.

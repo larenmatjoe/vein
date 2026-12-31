@@ -3,6 +3,18 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2026-12-31: Phase 2 finished
+
+Every save is now a git commit, and old versions can be viewed, compared and restored. 135 tests
+pass, five of them running the app with real git. Removing two safeguards made four of those five
+fail, as they should.
+
+- **Text from before Vein:** the first save of an existing note would have recorded only the new
+  text. Vein now commits the old text first, so it can always be restored.
+- **Failed commits:** the note is still saved. When quitting, Vein stays open to show the reason.
+- **Identity:** git needs a name and email to commit. A new vault without them saves notes but
+  records nothing, and the status bar says so.
+
 ## 2026-12-31: Phase 1 finished
 
 Vein can now open a folder, browse and edit its notes, and save them. 128 tests pass, and the

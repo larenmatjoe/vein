@@ -24,6 +24,7 @@ desktop window can be a second one later.
 | `vein.main` | Parse arguments, provide real services, start the app | everything |
 | `vein.app` | App state, `Msg` type, update function, drawing | `tui` |
 | `vein.editor` | Note text, cursor, undo, wrapping | `tui` (drawing only) |
+| `vein.timeline` | The history screen of one note | `tui`, `history` |
 | `vein.vault` | List, read, write, create and rename notes; detect outside changes | filesystem |
 | `vein.links` | Find `[[links]]` in text, resolve them, keep the backlink index | nothing (pure) |
 | `vein.search` | Fuzzy file names, full-text search | `fuzzy` |
@@ -55,6 +56,7 @@ Screen    Main | OpenNote | Search | History | Confirm
 ```
 Ctrl+S
   1. Re-read the file; if it differs from what we loaded, ask the user
+     If git has not recorded the text on disk, commit that first
   2. Write atomically, so a crash cannot leave half a note
   3. Mark the buffer saved, update the link index
   4. If tracking is on:  git add -- PATH
