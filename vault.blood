@@ -1,0 +1,185 @@
+/// The vault: a folder of notes. Lists, reads, writes and creates `.md` files, and notices
+/// when a file changed outside Vein.
+namespace vein.vault
+
+/// `notes` holds paths relative to `root`, separated by "/", sorted.
+pub struct Vault { pub root: str, pub notes: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub enum SaveResult { Saved, Unchanged, ChangedOnDisk, IsLink }
+
+/// A note name that cannot be used, with a reason to show the user.
+pub struct BadName { pub reason: str }
+
+/// Opens `root` and lists its notes. Fails if `root` itself cannot be listed.
+pub fn Vault.open(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    Vault { root: root.clone(), notes: list_notes(root)? }
+}
+
+/// Lists the notes again. If that fails, the old list stays.
+pub fn Vault.refresh(mut v: Vault) needs { std.sys.Fs } fails { std.sys.IoError } {
+    v.notes = list_notes(v.root)?
+}
+
+pub fn Vault.full_path(v: Vault, path: str) -> str {
+    std.path.join(v.root, path)
+}
+
+/// Fails `std.Malformed` when the file is not valid UTF-8.
+pub fn Vault.read(v: Vault, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(v.full_path(path))?
+}
+
+/// Writes `text` exactly as given. `loaded` is the text last read from disk: unless `force` is
+/// set, a file that no longer matches it (or is gone) is left alone and reported as
+/// `ChangedOnDisk`. A path that leads outside the vault fails `IoKind.Invalid`.
+///
+/// `Fs.write` swaps in a finished file, so a crash cannot leave half a note, and keeps the
+/// permissions (`write_atomic` would reset them). It would also turn a symbolic link into a regular
+/// file, and following the link could write outside the vault, so a linked note is left alone and
+/// reported as `IsLink`, even with `force`.
+pub fn Vault.save(
+    mut v: Vault, path: str, text: str, loaded: str, force: bool,
+) -> SaveResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = v.full_path(path)
+    if leaves_vault(path) || has_linked_folder(v.root, path)? {
+        fail std.sys.io(std.sys.IoKind.Invalid, full)
+    }
+    if is_link(full)? { return .IsLink }
+    let disk = read_if_present(full)?
+    if !force && !holds(disk, loaded) { return .ChangedOnDisk }
+    if holds(disk, text) { return .Unchanged }
+    if disk is .None { make_parent(full)? }
+    std.sys.Fs.write(full, std.bytes.of_str(text))?
+    add_note(mut v, path)
+    .Saved
+}
+
+/// Creates an empty note and any missing folders above it. Fails `IoKind.Exists` when anything,
+/// even a broken link, already has that name.
+pub fn Vault.create(mut v: Vault, path: str) needs { std.sys.Fs } fails { std.sys.IoError, BadName } {
+    let name = normalize_name(path)?
+    if has_linked_folder(v.root, name)? {
+        fail BadName { reason: "a folder in this path is a link" }
+    }
+    let full = v.full_path(name)
+    make_parent(full)?
+    // CreateNew checks and creates in one step, so an existing file can never be emptied.
+    let fd = std.sys.Fs.open(full, std.sys.OpenHow.CreateNew)?
+    std.sys.Fs.close(move fd)?
+    add_note(mut v, name)
+}
+
+/// Turns what the user typed into a relative `.md` path that stays inside the vault.
+pub fn normalize_name(input: str) -> str fails { BadName } {
+    for c: u32 in input.chars() {
+        if c < 32 || (c >= 127 && c < 160) {
+            fail BadName { reason: "the name contains a control character" }
+        }
+    }
+    let name = input.trim()
+    if name.is_empty() { fail BadName { reason: "the name is empty" } }
+    if name.starts_with("/") { fail BadName { reason: "the name must not start with \"/\"" } }
+    for part in name.split("/") {
+        if part.trim().is_empty() {
+            fail BadName { reason: "a folder or file name is empty" }
+        }
+        if part == "." || part == ".." {
+            fail BadName { reason: "\".\" and \"..\" are not allowed" }
+        }
+        if part.starts_with(".") {
+            fail BadName { reason: "names starting with \".\" are hidden" }
+        }
+    }
+    if !name.ends_with(".md") { name.push(".md") }
+    name
+}
+
+/// Every note under `root`. Folders are visited from a list instead of by recursion, so deep
+/// trees cannot overflow the stack.
+priv fn list_notes(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let notes: Vec<str> = []
+    let folders: Vec<str> = [""]
+    let next: u64 = 0
+    while next < folders.len() {
+        let folder = folders[next].clone()
+        next += 1
+        let here = if folder.is_empty() { root.clone() } else { std.path.join(root, folder) }
+        let entries: Vec<std.sys.DirEntry> = if folder.is_empty() {
+            std.sys.Fs.list(here)?
+        } else {
+            // One unreadable folder must not hide the rest of the vault.
+            try { std.sys.Fs.list(here)? } catch { std.sys.IoError { .. } => continue }
+        }
+        for entry in entries {
+            if entry.hidden || entry.name.starts_with(".") { continue }
+            let path = if folder.is_empty() { entry.name.clone() } else { "${folder}/${entry.name}" }
+            match entry.kind {
+                .Dir => folders.push(path),
+                .File => if path.ends_with(".md") { notes.push(path) },
+                .Symlink => if path.ends_with(".md") && links_to_file(std.path.join(root, path)) {
+                    notes.push(path)
+                },
+                .Other => (),
+            }
+        }
+    }
+    notes.sort()
+    notes
+}
+
+priv fn links_to_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn add_note(mut v: Vault, path: str) {
+    if v.notes.contains(path) { return }
+    v.notes.push(path.clone())
+    v.notes.sort()
+}
+
+/// The raw bytes, so invalid UTF-8 can still be compared; `None` when there is no such file.
+priv fn read_if_present(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn holds(disk: Option<Vec<u8>>, text: str) -> bool {
+    match disk {
+        .Some(bytes) => std.bytes.eq(bytes.view_of(), text),
+        .None => false,
+    }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => false,
+        _ => ?,
+    }
+}
+
+priv fn make_parent(full: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(full) is .Some(parent) { std.sys.Fs.make_dir_all(parent.to_owned())? }
+}
+
+priv fn leaves_vault(path: str) -> bool {
+    std.path.is_abs(path) || path.split("/").contains("..")
+}
+
+/// Whether a folder in `path` is a symbolic link, which could lead outside the vault.
+priv fn has_linked_folder(root: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = path.split("/")
+    let at = root.clone()
+    for i in 0..parts.len() - 1 {
+        at = std.path.join(at, parts[i])
+        if !std.sys.Fs.exists(at)? { return false }
+        if std.sys.Fs.stat(at)?.kind is .Symlink { return true }
+    }
+    false
+}
