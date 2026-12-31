@@ -1,0 +1,353 @@
+/// Checks how tasks are found and ticked in text, and drives the tasks screen with keys against an
+/// in-memory vault.
+namespace vein.todo
+
+enum Msg { Noop }
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent.to_owned())? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// The day the screen tests take as today: 2027-01-05.
+fn today() -> i64 { std.time.days_from_civil(std.time.parse_date("2027-01-05") ?? std.time.civil_from_days(0)) }
+
+fn opened() -> Todo needs { std.sys.Fs } fails { std.sys.IoError } {
+    Todo.open(vein.vault.Vault.open("/v")?, today())
+}
+
+/// The tasks of one note, `a.md`.
+fn over(text: str) -> Todo needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/v/a.md", text)?
+    opened()?
+}
+
+fn screen(mut t: Todo, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw { mut v => t.draw(mut v, cols, rows) }
+    app
+}
+
+/// The reversed characters on screen.
+fn marked(app: tui.TestApp<Msg>) -> str {
+    let out = ""
+    for i in 0..app.rt.grid.cols * app.rt.grid.rows {
+        let cell = std.buf.get(app.rt.grid.front_a, i)
+        if (terminal.unpack_attr(cell).bits & ui.tokens.ATTR_REVERSE) == 0 { continue }
+        let glyph = terminal.unpack_glyph(cell)
+        if glyph >= 32 && glyph < 0x110000 { out.push(std.text.from_scalar(glyph)) }
+    }
+    out
+}
+
+/// The selected task as "path:text", or "none".
+fn chosen(t: Todo) -> str {
+    match t.choice() {
+        .Some(task) => "${task.path}:${task.item.text}",
+        .None => "none",
+    }
+}
+
+/// What the app does to tick the selected task.
+fn tick(mut t: Todo, text: str) -> str {
+    let .Some(task) = t.choice() else { return text.clone() }
+    let next = toggled(text, task.item) ?? text.clone()
+    t.update(task.path, next)
+    next
+}
+
+/// The tasks in a text, as "[ ]text|" and "[x]text|".
+fn texts(text: str) -> str {
+    let out = ""
+    for item in find_tasks(text) { out.push("${if item.done { "[x]" } else { "[ ]" }}${item.text}|") }
+    out
+}
+
+/// The due date of the only task in a line, or "none".
+fn due(line: str) -> str {
+    let items = find_tasks("- [ ] $line")
+    if items.len() != 1 { return "${items.len()} tasks" }
+    if items[0].due is .Some(day) { "${std.time.civil_from_days(day)}" } else { "none" }
+}
+
+// Finding
+
+test "every kind of list item can be a task" {
+    assert texts("- [ ] a\n* [x] b\n+ [X] c\n\n1. [ ] d\n\n1) [x] e\n") == "[ ]a|[x]b|[x]c|[ ]d|[x]e|"
+    assert texts("no\n- plain\n- [y] y\n- [] none\n- [ ]glued\n-[ ] glued\n[ ] bare\n") == ""
+    assert texts("") == "" && texts("- [ ]") == "" && texts("- [ ] ") == "" && texts("- [ ] a") == "[ ]a|"
+}
+
+test "nested tasks are found with spaces and with tabs" {
+    assert texts("- [ ] a\n  - [ ] b\n    - [x] c\n- d\n    - [ ] e\n") == "[ ]a|[ ]b|[x]c|[ ]e|"
+    assert texts("- [ ] a\n\t- [ ] b\n\t\t- [x] c\n") == "[ ]a|[ ]b|[x]c|"
+    assert texts("> - [ ] quoted\n") == "[ ]quoted|"
+}
+
+test "code is not a task" {
+    assert texts("```\n- [ ] a\n```\n- [ ] b\n") == "[ ]b|"
+    assert texts("~~~~\n- [ ] a\n~~~\n- [ ] still\n~~~~\n- [ ] b\n") == "[ ]b|"
+    assert texts("- item\n  ```\n  - [ ] a\n  ```\n  - [ ] b\n") == "[ ]b|"
+    assert texts("```\n- [ ] never closed\n") == ""
+    assert texts("text\n\n    - [ ] indented\n\n- [ ] b\n") == "[ ]b|"
+    assert texts("\t- [ ] indented\n") == ""
+    assert texts("`- [ ] a` and - [ ] b\n- `[ ] c`\n") == ""
+}
+
+test "an item keeps the place of its box and the whole line" {
+    let text = "Días\r\n\r\n  - [ ] Llamar a Zoé\r\n  - [x] 中文\r\n"
+    let items = find_tasks(text)
+    assert items.len() == 2
+    assert items[0].line == "  - [ ] Llamar a Zoé" && items[0].text == "Llamar a Zoé"
+    assert items[1].line == "  - [x] 中文" && items[1].text == "中文" && items[1].done
+    assert text[items[0].offset - 1..items[0].offset + 2] == "[ ]"
+    assert text[items[1].offset - 1..items[1].offset + 2] == "[x]"
+}
+
+test "only the first line of a task counts" {
+    let items = find_tasks("- [ ] a\n  more due:2027-01-05\n")
+    assert items.len() == 1 && items[0].text == "a" && (items[0].due is .None)
+}
+
+// Due dates
+
+test "both ways to write a due date are read" {
+    assert due("a due:2027-01-05") == "2027-01-05"
+    assert due("due:2028-02-29 a") == "2028-02-29"
+    assert due("a (due:2027-01-05).") == "2027-01-05"
+    assert due("a 📅 2027-01-05") == "2027-01-05"
+    assert due("a 📅2027-01-05 #home") == "2027-01-05"
+    assert due("a due:soon due:2027-01-05") == "2027-01-05"
+}
+
+test "what is not a real date is no date" {
+    for line in [
+        "a", "a due:", "a due:2027", "a due:2027-02-29", "a due:2027-13-01", "a due:2027-00-10", "a due:2027-1-5",
+        "a due:2027-01-055", "a due:2027/01/05", "a due:+027-01-05", "a overdue:2027-01-05", "a 2027-01-05", "a 📅",
+        "a 📅 tomorrow", "a due:2027-01-é", "a `due:2027-01-05`",
+    ] {
+        assert due(line) == "none"
+    }
+}
+
+test "the shown text leaves the date out, but is never empty" {
+    assert texts("- [ ] a due:2027-01-05 b\n- [ ] c 📅 2027-01-05\n- [ ] due:2027-01-05\n- [ ] d due:2027-13-01\n") ==
+        "[ ]a b|[ ]c|[ ]due:2027-01-05|[ ]d due:2027-13-01|"
+}
+
+// Ticking
+
+test "ticking changes one character and nothing else" {
+    let text = "# é\r\n- [ ] a\r\n\t- [X] b  \r\n- [ ] a"
+    let items = find_tasks(text)
+    assert toggled(text, items[0]) == .Some("# é\r\n- [x] a\r\n\t- [X] b  \r\n- [ ] a")
+    assert toggled(text, items[1]) == .Some("# é\r\n- [ ] a\r\n\t- [ ] b  \r\n- [ ] a")
+    assert toggled(text, items[2]) == .Some("# é\r\n- [ ] a\r\n\t- [X] b  \r\n- [x] a")
+}
+
+test "a note that changed is not ticked" {
+    let old = "- [ ] one\n- [ ] two\n"
+    let item = find_tasks(old)[1].clone()
+    assert toggled(old, item) == .Some("- [ ] one\n- [x] two\n")
+    for text in [
+        // Already ticked, reworded, longer, shorter, other marker, indented, or the line above it changed.
+        "- [ ] one\n- [x] two\n", "- [ ] one\n- [ ] too\n", "- [ ] one\n- [ ] two!\n", "- [ ] one\n- [ ] tw\n",
+        "- [ ] one\n* [ ] two\n", "- [ ] one\n - [ ] two\n", "- [ ] ones\n- [ ] two\n", "- [ ] on\n- [ ] two\n",
+        // Gone, moved, or cut off, also in the middle of a character.
+        "", "- [ ] one\n", "- [ ] two\n- [ ] one\n", "- [ ] one\n- [", "- [ ] one 中中中",
+        // The same bytes at the same place, but now code.
+        "~~~ a.txt\n- [ ] two\n",
+    ] {
+        assert toggled(text, item) is .None
+    }
+    // Changes after the line do no harm.
+    assert toggled("${old}\nmore\n", item) == .Some("- [ ] one\n- [x] two\n\nmore\n")
+}
+
+test "in random text, every task can be ticked and unticked" (seed: u64, mut t: std.Tape) {
+    let parts = [
+        "- [ ] a", "- [x] b", "* ", "1. ", "[ ] ", "[x] ", "\n", "\n", "\r\n", "  ", "    ", "\t", "> ", "```", "`",
+        "due:2027-01-05", "📅 ", "é", "中", "---", "# ", "|", "<div>", "[x]: y", "\\", "\r", "\u{0}", "\u{feff}",
+    ]
+    for _round in 0..200u64 {
+        let text = ""
+        for _i in 0..t.pick(25) { text.push(parts[t.pick(parts.len())]) }
+        for item in find_tasks(text) {
+            assert text.byte(item.offset - 1) == '[' && text.byte(item.offset + 1) == ']'
+            assert (text.byte(item.offset) == ' ') == !item.done
+            let next = toggled(text, item) ?? ""
+            assert next.len() == text.len()
+            assert next[0..item.offset] == text[0..item.offset]
+            assert next[item.offset + 1..next.len()] == text[item.offset + 1..text.len()]
+            assert toggled(next, item) is .None
+        }
+    }
+}
+
+// The list
+
+test "tasks are grouped by date, then in note order" {
+    provide { std.sys.MemFs } {
+        put("/v/b.md", "- [ ] none b\n- [ ] late due:2027-01-04\n- [ ] now b due:2027-01-05\n- [x] old\n")?
+        put("/v/a.md", "- [ ] none a\n- [ ] far due:2028-01-01\n- [ ] near due:2027-01-06\n- [ ] later due:2026-12-01\n- [ ] now a due:2027-01-05\n")?
+        let t = opened()?
+        let app = screen(mut t, 60, 14)
+        assert app.row(0) == "8 open, 1 done (A shows them)"
+        let want = [
+            "Overdue", "later", "late", "Today", "now a", "now b", "Later", "near", "far", "No date", "none a", "none b",
+        ]
+        for i in 0..want.len() { assert app.row(i + 1).contains(want[i]) }
+        assert app.row(13) == ""
+        assert app.row(2).starts_with("› [ ] later") && app.row(2).ends_with("  2026-12-01  a.md")
+        assert app.row(3).starts_with("  [ ] late") && app.row(3).ends_with("  2027-01-04  b.md")
+        assert marked(app).starts_with("› [ ] later") && marked(app).ends_with("a.md")
+    }
+}
+
+test "a shows and hides the done tasks" {
+    provide { std.sys.MemFs } {
+        let t = over("- [x] did\n- [ ] do\n")?
+        assert !screen(mut t, 60, 8).contains("did")
+        t.key('a')
+        let app = screen(mut t, 60, 8)
+        assert app.row(3) == "Done" && app.row(4).contains("[x] did")
+        t.key(terminal.KEY_END)
+        assert chosen(t) == "a.md:did"
+        t.key('A')
+        assert chosen(t) == "a.md:do"
+    }
+}
+
+test "keys move the selection and stop at the ends" {
+    provide { std.sys.MemFs } {
+        let text = ""
+        for i in 10..40u64 { text.push("- [ ] task $i\n") }
+        let t = over(text)?
+        t.key(terminal.KEY_UP)
+        assert screen(mut t, 40, 7).row(1) == "No date"
+        t.key(terminal.KEY_PAGE_DOWN)
+        assert chosen(t) == "a.md:task 15"
+        t.key(terminal.KEY_DOWN)
+        let app = screen(mut t, 40, 7)
+        assert app.row(6).starts_with("› [ ] task 16") && app.row(0).contains("30 open")
+        t.key(terminal.KEY_END)
+        t.key(terminal.KEY_DOWN)
+        t.key(terminal.KEY_PAGE_DOWN)
+        assert screen(mut t, 40, 7).row(6).starts_with("› [ ] task 39")
+        assert screen(mut t, 40, 20).row(19).starts_with("› [ ] task 39")
+        t.key(terminal.KEY_PAGE_UP)
+        t.key(terminal.KEY_HOME)
+        t.key(terminal.KEY_PAGE_UP)
+        assert chosen(t) == "a.md:task 10"
+        assert screen(mut t, 40, 7).row(1) == "No date"
+    }
+}
+
+// After a change
+
+test "after ticking, the next task is selected" {
+    provide { std.sys.MemFs } {
+        let t = over("- [ ] a\n- [ ] b\n- [ ] c\n")?
+        t.key(terminal.KEY_DOWN)
+        let text = tick(mut t, "- [ ] a\n- [ ] b\n- [ ] c\n")
+        assert text == "- [ ] a\n- [x] b\n- [ ] c\n" && chosen(t) == "a.md:c"
+        text = tick(mut t, text)
+        assert chosen(t) == "a.md:a"
+        text = tick(mut t, text)
+        assert text == "- [x] a\n- [x] b\n- [x] c\n" && chosen(t) == "none"
+        t.key('a')
+        assert chosen(t) == "a.md:a"
+        assert tick(mut t, text) == "- [ ] a\n- [x] b\n- [x] c\n"
+    }
+}
+
+test "a change elsewhere keeps the same task selected" {
+    provide { std.sys.MemFs } {
+        put("/v/b.md", "- [ ] b\n")?
+        let t = over("- [ ] a\n")?
+        t.key(terminal.KEY_END)
+        t.update("a.md", "- [ ] a\n- [ ] new\n- [ ] first due:2027-01-01\n")
+        assert chosen(t) == "b.md:b"
+        t.update("a.md", "")
+        assert chosen(t) == "b.md:b"
+        t.update("b.md", "")
+        assert chosen(t) == "none"
+    }
+}
+
+// What is shown
+
+test "an empty list is explained" {
+    provide { std.sys.MemFs } {
+        let none = Todo.empty()
+        assert chosen(none) == "none"
+        assert screen(mut none, 80, 6).contains("No tasks yet") && screen(mut none, 80, 6).contains("- [ ] Water")
+        for code in [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN, terminal.KEY_HOME, terminal.KEY_END, 'a'] {
+            none.key(code)
+            assert chosen(none) == "none"
+        }
+        let t = over("- [x] a\n")?
+        assert screen(mut t, 60, 6).contains("Nothing left to do.")
+    }
+}
+
+test "notes that cannot be read are skipped and counted" {
+    provide { std.sys.MemFs } {
+        put("/v/gone.md", "- [ ] gone\n")?
+        put("/v/a.md", "- [ ] a\n")?
+        std.sys.Fs.write("/v/bad.md", [255u8])?
+        let vault = vein.vault.Vault.open("/v")?
+        std.sys.Fs.remove("/v/gone.md")?
+        let t = Todo.open(vault, today())
+        let app = screen(mut t, 60, 6)
+        assert app.row(0) == "1 open" && app.row(1) == "2 notes could not be read" && app.row(3).contains("[ ] a")
+    }
+}
+
+test "long texts and paths are cut to the width" {
+    provide { std.sys.MemFs } {
+        put("/v/${"deep/".repeat(20)}note.md", "- [ ] ${"中文 word ".repeat(30)}due:2027-01-05\n")?
+        let t = opened()?
+        for cols in [48u16, 61, 80] {
+            let row = screen(mut t, cols, 5).row(2)
+            assert row.contains("[ ] 中") && row.contains("…") && row.contains("2027-01-05") && row.ends_with("deep/note.md")
+        }
+        assert screen(mut t, 30, 5).row(2).ends_with("2027-01-05")
+        let small = screen(mut t, 20, 3)
+        assert small.row(1) == "Today" && small.row(2).starts_with("› [ ] 中")
+    }
+}
+
+test "escape codes in notes and paths never reach the terminal" {
+    provide { std.sys.MemFs } {
+        let bad = "\u{1b}]0;owned\u{7}\u{1b}[6n\u{9b}6n\u{202e}"
+        put("/v/${bad}x.md", "- [ ] ${bad}dog${bad}\n")?
+        let t = opened()?
+        for cols in [8u16, 20, 80] {
+            let out = screen(mut t, cols, 6).ansi_str()
+            assert !out.contains("owned") && !out.contains("\u{1b}[6n") && !out.contains("\u{9b}")
+            assert !out.contains("\u{202e}") && !out.contains("\u{7}")
+        }
+        assert screen(mut t, 80, 6).row(2).contains("[ ] dog") && screen(mut t, 80, 6).row(2).ends_with("x.md")
+    }
+}
+
+test "every small size and any text can be drawn" {
+    provide { std.sys.MemFs } {
+        put("/v/中/é👩‍👩‍👧.md", "- [ ] 中文 due:2027-01-05\n- [ ] 👩‍👩‍👧\n- [x] e\u{301}\tx\n- [ ] late due:2020-01-01\n")?
+        std.sys.Fs.write("/v/bad.md", [255u8])?
+        let t = opened()?
+        t.key('a')
+        for cols in 1..64u16 {
+            for rows in 1..9u16 {
+                t.key(terminal.KEY_HOME)
+                for _i in 0..4u64 {
+                    let app = screen(mut t, cols, rows)
+                    // Below the two rows above the list, the selected task is always in view.
+                    assert rows < 3 || cols < 2 || marked(app).starts_with("›")
+                    t.key(terminal.KEY_DOWN)
+                }
+            }
+        }
+    }
+}
