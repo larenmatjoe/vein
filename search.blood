@@ -1,0 +1,46 @@
+/// Finding notes by name and by text. Touches no files.
+namespace vein.search
+
+/// A line containing the query. `line_no` starts at 1.
+pub struct Hit { pub path: str, pub line_no: u64, pub line: str }
+
+/// Notes whose path fuzzily matches `query`, best first, ignoring case. An empty query returns
+/// the first `limit` notes in their given order.
+pub fn match_names(query: str, notes: [str], limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    // `rank_lines` reads a limit of 0 as "no limit".
+    if limit == 0 { return out }
+    if query.trim().is_empty() {
+        for i in 0..std.num.min(limit, notes.len()) { out.push(notes[i].clone()) }
+        return out
+    }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let ranked = matcher.rank_lines(query, notes, limit, .Fuzzy)
+    for r in ranked { out.push(notes[r.index].clone()) }
+    out
+}
+
+/// Up to `limit` lines of `text` containing `query`, ignoring ASCII case, at most one hit per
+/// line. An empty query finds nothing.
+pub fn find_text(query: str, path: str, text: str, limit: u64) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    if query.is_empty() { return hits }
+    let lines = text.lines_views()
+    for i in 0..lines.len() {
+        if hits.len() >= limit { break }
+        let line: view str = lines[i]
+        if contains_fold(line, query) {
+            hits.push(Hit { path: path.clone(), line_no: i + 1, line: line.to_owned() })
+        }
+    }
+    hits
+}
+
+priv fn contains_fold(line: str, query: str) -> bool {
+    try {
+        let _ = std.text.find_fold_from(line, query, 0)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+}

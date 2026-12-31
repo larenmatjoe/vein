@@ -1,0 +1,62 @@
+namespace vein.search
+
+test "an empty query returns the first notes in order" {
+    let notes = ["zebra.md", "a.md", "middle.md"]
+    let got = match_names("", notes, 2)
+    assert got.len() == 2
+    assert got[0] == "zebra.md"
+    assert got[1] == "a.md"
+    assert match_names("  ", notes, 10).len() == 3
+}
+
+test "a limit of zero returns nothing" {
+    assert match_names("", ["a.md"], 0).len() == 0
+    assert match_names("a", ["a.md"], 0).len() == 0
+    assert find_text("a", "a.md", "a", 0).len() == 0
+}
+
+test "the best name comes first and non-matches are left out" {
+    let got = match_names("blood", ["b-l-o-o-d.md", "journal.md", "ideas/blood.md"], 10)
+    assert got.len() == 2
+    assert got[0] == "ideas/blood.md"
+    assert got[1] == "b-l-o-o-d.md"
+}
+
+test "names match in any case and respect the limit" {
+    let got = match_names("BLOOD", ["blood.md", "Blood2.md", "x.md"], 10)
+    assert got.len() == 2
+    assert match_names("blood", ["blood.md", "blood2.md", "blood3.md"], 1).len() == 1
+}
+
+test "text hits carry path, line number and the unchanged line" {
+    let hits = find_text("blood", "ideas/a.md", "# Title\n\n  Learning BLOOD today\nnothing\nblood", 10)
+    assert hits.len() == 2
+    assert hits[0].path == "ideas/a.md"
+    assert hits[0].line_no == 3
+    assert hits[0].line == "  Learning BLOOD today"
+    assert hits[1].line_no == 5
+}
+
+test "a line with several matches is one hit" {
+    assert find_text("a", "n.md", "a a a\na", 10).len() == 2
+}
+
+test "text search stops at the limit" {
+    let hits = find_text("x", "n.md", "x1\nx2\nx3", 2)
+    assert hits.len() == 2
+    assert hits[1].line == "x2"
+}
+
+test "empty queries, empty text and misses find nothing" {
+    assert find_text("", "n.md", "abc", 10).len() == 0
+    assert find_text("a", "n.md", "", 10).len() == 0
+    assert find_text("zz", "n.md", "abc", 10).len() == 0
+}
+
+test "Windows line endings and non-ASCII text are handled" {
+    let hits = find_text("CAF", "n.md", "one\r\ncafé ☕\r\n", 10)
+    assert hits.len() == 1
+    assert hits[0].line_no == 2
+    assert hits[0].line == "café ☕"
+    assert find_text("é", "n.md", "café", 10).len() == 1
+}
