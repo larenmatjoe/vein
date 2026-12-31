@@ -183,3 +183,33 @@ priv fn has_linked_folder(root: str, path: str) -> bool needs { std.sys.Fs } fai
     }
     false
 }
+
+/// Moves a note, making missing folders. Never replaces another file: fails `IoKind.Exists`.
+pub fn Vault.rename(mut v: Vault, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, BadName } {
+    let name = normalize_name(to)?
+    let old = v.full_path(from)
+    let new = v.full_path(name)
+    if leaves_vault(from) || has_linked_folder(v.root, from)? { fail std.sys.io(std.sys.IoKind.Invalid, old) }
+    if has_linked_folder(v.root, name)? { fail BadName { reason: "a folder in this path is a link" } }
+    // `stat` does not follow links, so a broken one counts as taken too.
+    let taken = try {
+        let _ = std.sys.Fs.stat(new)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => false,
+        _ => ?,
+    }
+    if taken { fail std.sys.io(std.sys.IoKind.Exists, new) }
+    make_parent(new)?
+    std.sys.Fs.rename(old, new)?
+    v.notes.retain { n => n != from }
+    add_note(mut v, name)
+}
+
+/// Deletes a note's file. A note that is a link loses only the link.
+pub fn Vault.delete(mut v: Vault, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = v.full_path(path)
+    if leaves_vault(path) || has_linked_folder(v.root, path)? { fail std.sys.io(std.sys.IoKind.Invalid, full) }
+    std.sys.Fs.remove(full)?
+    v.notes.retain { n => n != path }
+}

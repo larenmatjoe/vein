@@ -370,3 +370,97 @@ pub fn LinkIndex.backlinks(ix: LinkIndex, path: str, paths: [str]) -> Vec<Backli
     }
     out
 }
+
+// --- Naming notes in links ---------------------------------------------------------------------
+
+/// The shortest link target that means only the note at `path`: its name, or else its whole path.
+pub fn target_for(path: str, paths: [str]) -> str {
+    let from: u64 = try { path.rfind("/")? + 1 } catch { std.NotFound { .. } => 0 }
+    let name = without_md(path[from..path.len()]).to_owned()
+    if resolve(name, paths) is .One(found) && found == path { name } else { without_md(path).to_owned() }
+}
+
+/// Whether a path can be written in a link.
+pub fn can_link(path: str) -> bool {
+    !(path.contains("[") || path.contains("]") || path.contains("|") || path.contains("#"))
+}
+
+/// The text with its links changed so that each still means the same note after `from` was renamed
+/// to `to`, or `.None` when no link needs it. `before` and `after` are all notes before and after
+/// the rename. Links that meant no note, or several, are left alone.
+pub fn retarget(text: str, before: [str], after: [str], from: str, to: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    for link in find_links(text) {
+        if link.target.is_empty() { continue }
+        let resolved = resolve(link.target, before)
+        let meant = if resolved is .One(path) { path.clone() } else { continue }
+        let wanted = if meant == from { to.clone() } else { meant }
+        if resolve(link.target, after) is .One(path) && path == wanted { continue }
+        let start = skip_blanks(text, link.start + 2, link.end)
+        out.push(text[at..start])
+        out.push(target_for(wanted, after))
+        at = start + link.target.len()
+    }
+    if at == 0 { return .None }
+    out.push(text[at..text.len()])
+    .Some(out)
+}
+
+/// The start of the unfinished link name the cursor is in: just after `[[` on the same line.
+pub fn open_link(text: str, caret: u64) -> Option<u64> {
+    let i = caret
+    while i > 0 {
+        let b = text.byte(i - 1)
+        if b == '\n' || b == ']' || b == '|' || b == '#' { return .None }
+        if b == '[' {
+            if i < 2 || text.byte(i - 2) != '[' { return .None }
+            // A space right after the brackets is more likely code, as in `[[ -f x`.
+            if i < text.len() && i < caret && is_blank(text.byte(i)) { return .None }
+            return .Some(i)
+        }
+        i -= 1
+    }
+    .None
+}
+
+// --- Tags --------------------------------------------------------------------------------------
+
+priv fn is_tag_byte(b: u8) -> bool {
+    b >= 128 || b == '_' || b == '-' || b == '/' || std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// The `#tags` in a text, without "#", each once, in order. Code, links and headings do not count,
+/// and a tag needs something other than digits.
+pub fn find_tags(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines_of(text) {
+        if (line.kind is .Code) { continue }
+        let i = line.start
+        while i < line.end {
+            let b = text.byte(i)
+            if b == '`' {
+                let run = run_of(text, i, line.end, '`')
+                i = code_end(text, i + run, line.end, run) ?? (i + run)
+                continue
+            }
+            if b == '[' && i + 1 < line.end && text.byte(i + 1) == '[' {
+                let skipped: Vec<Link> = []
+                i = read_link(text, i, line.end, mut skipped)
+                continue
+            }
+            let starts = b == '#' && (i == line.start || is_blank(text.byte(i - 1)) || text.byte(i - 1) == '(')
+            i += 1
+            if !starts { continue }
+            let from = i
+            let named = false
+            while i < line.end && is_tag_byte(text.byte(i)) {
+                if !std.text.is_ascii_digit(text.byte(i)) { named = true }
+                i += 1
+            }
+            let tag = text[from..i].clone()
+            if named && !out.contains(tag) { out.push(tag) }
+        }
+    }
+    out
+}

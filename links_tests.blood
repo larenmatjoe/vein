@@ -392,3 +392,40 @@ test "a heading alone links into the same note" {
     assert links == [Link { target: "", heading: "Setup", label: "below", start: 4, end: 20 }]
     assert resolve("", ["a.md"]) == Resolved.Missing
 }
+
+test "renaming keeps every link meaning the same note" {
+    let before = ["blood.md", "home/todo.md", "plan.md"]
+    let after = ["lang/rust.md", "home/todo.md", "plan.md"]
+    let text = "[[blood]] [[ Blood#Use|it]] [[blood.md]] `[[blood]]` [[todo]] [[none]] é [[blood\\|x]]"
+    assert retarget(text, before, after, "blood.md", "lang/rust.md") == Option.Some("[[rust]] [[ rust#Use|it]] [[rust]] `[[blood]]` [[todo]] [[none]] é [[rust\\|x]]")
+    assert retarget("no [[plan]] change", before, after, "blood.md", "lang/rust.md") is .None
+}
+
+test "moving a note leaves links by name alone, and changes links by path" {
+    let before = ["a/note.md", "b.md"]
+    let after = ["c/note.md", "b.md"]
+    assert retarget("[[note]] [[a/note|n]]", before, after, "a/note.md", "c/note.md") == Option.Some("[[note]] [[note|n]]")
+}
+
+test "a rename that makes another name ambiguous fixes the links to it" {
+    let before = ["home/todo.md", "idea.md"]
+    let after = ["home/todo.md", "work/todo.md"]
+    assert retarget("[[todo]] [[idea]]", before, after, "idea.md", "work/todo.md") == Option.Some("[[home/todo]] [[work/todo]]")
+    assert target_for("home/todo.md", before) == "todo"
+}
+
+test "an unfinished link is found where it is being typed" {
+    assert open_link("see [[bl", 8) == Option.Some(6u64)
+    assert open_link("see [[", 6) == Option.Some(6u64)
+    assert open_link("[[a]] b", 7) is .None
+    assert open_link("[[a|b", 5) is .None
+    assert open_link("[[a#b", 5) is .None
+    assert open_link("[[a\nb", 5) is .None
+    assert open_link("[a", 2) is .None
+    assert open_link("if [[ -f", 8) is .None
+}
+
+test "tags are found outside code, links and headings" {
+    let text = "# Title\n#one and (#two/deep) x#no #123 #2026-plan `#code` [[a#b]] #one\n```\n#fenced\n```\n#étage."
+    assert find_tags(text) == ["one", "two/deep", "2026-plan", "étage"]
+}

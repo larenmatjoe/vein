@@ -310,3 +310,38 @@ test "normalize_name rejects unsafe names" {
         assert rejected(bad)
     }
 }
+
+test "rename moves a note, makes folders, and never replaces a file" {
+    provide { std.sys.MemFs } {
+        put("/v/a.md", "one")?
+        put("/v/b.md", "two")?
+        let v = Vault.open("/v")?
+        v.rename("a.md", "sub/c")?
+        assert same(v.notes, ["b.md", "sub/c.md"])
+        assert v.read("sub/c.md")? == "one"
+        assert !std.sys.Fs.exists("/v/a.md")?
+        let taken = try { v.rename("sub/c.md", "b.md")?; "moved" } catch {
+            std.sys.IoError { kind: .Exists, .. } => "taken",
+            std.sys.IoError { .. } | BadName { .. } => "other",
+        }
+        assert taken == "taken"
+        assert v.read("b.md")? == "two" && v.read("sub/c.md")? == "one"
+        let bad = try { v.rename("b.md", "../b")?; "moved" } catch {
+            BadName { .. } => "bad",
+            std.sys.IoError { .. } => "other",
+        }
+        assert bad == "bad"
+    }
+}
+
+test "delete removes one note" {
+    provide { std.sys.MemFs } {
+        put("/v/a.md", "one")?
+        put("/v/b.md", "two")?
+        let v = Vault.open("/v")?
+        v.delete("a.md")?
+        assert same(v.notes, ["b.md"])
+        assert !std.sys.Fs.exists("/v/a.md")?
+        assert (try v.delete("../x.md")) is .Err(_)
+    }
+}
