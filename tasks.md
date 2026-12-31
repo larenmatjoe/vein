@@ -4,7 +4,7 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 
 ## Phase 0: Prove the stack
 
-- [ ] 0.1 Build the Nix environment; `./dev blood --version` works
+- [ ] 0.1 Build the Nix environment; `./dev blood --version` works (in progress: downloading Clang)
 - [ ] 0.2 Pin the toolchain and add `tui`, `git`, `diff`, `fuzzy`
 - [ ] 0.3 Smallest TUI: shows text, resizes, quits, restores the terminal
 - [ ] 0.4 Try multi-line input with a 5,000-line note
