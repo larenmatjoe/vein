@@ -318,7 +318,7 @@ priv fn App.save(
 
 // --- History -----------------------------------------------------------------------------------
 
-priv fn App.show_history(mut a: App) needs { std.sys.Clock, std.sys.Fs } {
+priv fn App.show_history(mut a: App) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if a.open.is_empty() {
         a.status = "Open a note to see its history"
         return

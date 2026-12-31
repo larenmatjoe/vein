@@ -1,0 +1,93 @@
+/// Names the user gave to versions. A name is the message of an annotated git tag called
+/// `vein/COMMIT`, so it belongs to a whole commit. No other refs are ever changed.
+namespace vein.names
+
+priv const REFS: str = "refs/tags/vein/"
+
+/// Whether this is a full commit id as git writes it: 40 hex digits, or 64 with SHA-256.
+priv fn is_full_id(id: str) -> bool {
+    if id.len() != 40 && id.len() != 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// The text on one line, without control characters.
+priv fn one_line(text: str) -> str {
+    let line = ""
+    for c: u32 in text.chars() { line.push(if c < 32 || c == 127 { " " } else { std.text.from_scalar(c) }) }
+    line.trim()
+}
+
+/// Whether the ref only points to another ref. Git would then change that other one.
+priv fn is_link(root: str, full_ref: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    try {
+        let _ = vein.history.git_ok(root, ["symbolic-ref", "--quiet", full_ref.clone()], vein.history.READ_LIMIT_NS)?
+        true
+    } catch {
+        vein.history.GitFailed { .. } => false,
+    }
+}
+
+/// Names the commit `id`, which must be a full commit id, replacing the name it had. An empty name
+/// removes it. After a failure the old name is still there.
+pub fn set_name(
+    t: vein.history.Tracker, id: str, name: str,
+) needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    if !is_full_id(id) { fail vein.history.GitFailed { reason: "this is not a version id" } }
+    let full_ref = "${REFS}$id"
+    let text = one_line(name)
+    if text.is_empty() {
+        let _ = vein.history.git_ok(
+            t.root, ["update-ref", "--no-deref", "-d", full_ref], vein.history.WRITE_LIMIT_NS,
+        )?
+        return
+    }
+    if is_link(t.root, full_ref) {
+        fail vein.history.GitFailed { reason: "the name's git tag points to another ref; remove the name first" }
+    }
+    // `--force` swaps the tag in one step. `verbatim` keeps a name that starts with `#`.
+    let _ = vein.history.git_ok(
+        t.root,
+        [
+            "tag", "--force", "--annotate", "--no-sign", "--cleanup=verbatim", "-m", text, "vein/$id",
+            "$id^{commit}",
+        ],
+        vein.history.WRITE_LIMIT_NS,
+    )?
+}
+
+/// All names, by full commit id. Tags under `vein/` that do not look like ours are skipped.
+pub fn names(
+    t: vein.history.Tracker,
+) -> Map<str, str> needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    // Three fields per tag, each ended by a zero byte, which git never prints inside one. The first
+    // is the commit an annotated tag is for, and empty for other tags.
+    let out = vein.history.git_ok(
+        t.root, ["for-each-ref", "--format=%(object)%00%(refname)%00%(contents)%00", REFS], vein.history.READ_LIMIT_NS,
+    )?
+    let fields = out.split("\0")
+    let found: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i + 2 < fields.len() {
+        // Git ends each tag with a line feed, which lands in front of the next one.
+        let id = fields[i].trim()
+        if is_full_id(id) && fields[i + 1] == "${REFS}$id" {
+            let name = first_line(fields[i + 2])
+            if !name.is_empty() { found.insert(id, name) }
+        }
+        i += 3
+    }
+    found
+}
+
+/// The first line that is not blank.
+priv fn first_line(text: str) -> str {
+    for line in text.lines() {
+        let name = one_line(line)
+        if !name.is_empty() { return name }
+    }
+    ""
+}

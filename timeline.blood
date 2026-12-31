@@ -9,6 +9,10 @@ const CONTEXT: u64 = 3
 pub struct Timeline {
     pub path: str
     pub versions: Vec<vein.history.Version>
+    /// Names the user gave to versions, by commit id.
+    priv names: Map<str, str>
+    /// Whether the names could not be read.
+    priv names_unread: bool
     pub selected: u64
     priv top: u64
     /// What the selected version changed, or its whole text when `full`.
@@ -24,21 +28,44 @@ pub struct Timeline {
 
 pub fn Timeline.empty() -> Timeline {
     Timeline {
-        path: "", versions: [], selected: 0, top: 0, lines: [], full: false, problem: "", scroll: 0, height: 1,
-        now: 0,
+        path: "", versions: [], names: Map.new(), names_unread: false, selected: 0, top: 0, lines: [], full: false,
+        problem: "", scroll: 0, height: 1, now: 0,
     }
 }
 
 /// Reads the versions of a note and shows the newest.
 pub fn Timeline.open(
     t: vein.history.Tracker, path: str, now: i64,
-) -> Timeline needs { std.sys.Fs } fails { vein.history.GitFailed } {
+) -> Timeline needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vein.history.GitFailed } {
     let l = Timeline.empty()
     l.path = path.clone()
     l.versions = t.versions(path, MAX_VERSIONS)?
     l.now = now
+    l.read_names(t)
     l.show(t)
     l
+}
+
+/// Reads the names again. When that fails the list still works, without names.
+priv fn Timeline.read_names(mut l: Timeline, t: vein.history.Tracker) needs { std.sys.Env, std.sys.Process } {
+    l.names = Map.new()
+    l.names_unread = false
+    try { l.names = vein.names.names(t)? } catch { vein.history.GitFailed { .. } => l.names_unread = true }
+}
+
+/// The name of the selected version, or "" when it has none.
+pub fn Timeline.name(l: Timeline) -> str {
+    if l.versions.is_empty() { return "" }
+    l.names.lookup(l.versions[l.selected].id) ?? ""
+}
+
+/// Names the selected version, replacing the name it had. An empty name removes it.
+pub fn Timeline.set_name(
+    mut l: Timeline, t: vein.history.Tracker, name: str,
+) needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    if l.versions.is_empty() { return }
+    vein.names.set_name(t, l.versions[l.selected].id, name)?
+    l.read_names(t)
 }
 
 priv fn Timeline.show(mut l: Timeline, t: vein.history.Tracker) needs { std.sys.Fs } {
@@ -110,7 +137,7 @@ pub fn Timeline.key(mut l: Timeline, t: vein.history.Tracker, code: u32) needs {
 }
 
 /// How long ago something was, or its date (UTC) after a week.
-fn age(time: i64, now: i64) -> str {
+pub fn age(time: i64, now: i64) -> str {
     let seconds = if now > time { now - time } else { 0 }
     if seconds < 60 { return "just now" }
     if seconds < 3600 { return "${seconds / 60} min ago" }
@@ -151,7 +178,11 @@ pub fn Timeline.draw<Msg>(mut l: Timeline, mut v: tui.View<Msg>, cols: u16, rows
 
 priv fn Timeline.draw_list<Msg>(mut l: Timeline, mut v: tui.View<Msg>) {
     let quiet = v.theme.quiet.foreground
-    v.text("Versions, newest first", foreground: quiet)
+    if l.names_unread {
+        v.text("Versions (names cannot be read)", foreground: v.theme.warn.foreground)
+    } else {
+        v.text("Versions, newest first", foreground: quiet)
+    }
     if l.versions.is_empty() {
         v.text("None yet. Save the note", foreground: quiet)
         v.text("to record one.", foreground: quiet)
@@ -160,9 +191,17 @@ priv fn Timeline.draw_list<Msg>(mut l: Timeline, mut v: tui.View<Msg>) {
     if l.selected < l.top { l.top = l.selected }
     if l.selected >= l.top + l.height { l.top = l.selected + 1 - l.height }
     for i in l.top..std.num.min(l.top + l.height, l.versions.len()) {
+        let when = age(l.versions[i].time, l.now)
+        if l.names.lookup(l.versions[i].id) is .Some(name) {
+            v.text_untrusted(
+                "$when  ★ $name", width: .Fill, reverse: i == l.selected, bold: true,
+                foreground: v.theme.accent.foreground,
+            )
+            continue
+        }
         // Vein's own messages repeat the path, which is already in the title.
         let message = l.versions[i].message.strip_suffix(" ${l.versions[i].path}") ?? l.versions[i].message.clone()
-        v.text_untrusted("${age(l.versions[i].time, l.now)}  $message", width: .Fill, reverse: i == l.selected)
+        v.text_untrusted("$when  $message", width: .Fill, reverse: i == l.selected)
     }
 }
 

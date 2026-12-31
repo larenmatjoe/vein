@@ -1,4 +1,71 @@
+/// Tests for the history screen. The ones with git use a temporary folder, cut off from the user's git
+/// settings.
 namespace vein.timeline
+
+enum Msg { Noop }
+
+/// Hides the user's git settings and identity from every git call in a test.
+priv fn no_user_settings() -> std.sys.EnvPatch fails { std.Malformed } {
+    let patch = std.sys.EnvPatch.new()
+    patch = patch.set("GIT_CONFIG_GLOBAL", "/dev/null")?
+    patch = patch.set("GIT_CONFIG_NOSYSTEM", "1")?
+    for name in [
+        "EMAIL", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+        "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE",
+    ] {
+        patch = patch.unset(name)
+    }
+    patch
+}
+
+priv fn git_in(
+    dir: str, words: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    vein.history.git_ok(dir, words, vein.history.WRITE_LIMIT_NS)?
+}
+
+/// Creates a repository with a made-up identity of its own, and tracks `folder` inside it.
+priv fn new_tracker(
+    root: str, folder: str,
+) -> vein.history.Tracker needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vein.history.GitFailed, std.sys.IoError } {
+    let vault = std.path.join(root, folder)
+    std.sys.Fs.make_dir_all(vault)?
+    let _ = git_in(root, ["init", "--quiet", "-b", "main"])?
+    let _ = git_in(root, ["config", "user.name", "Test Person"])?
+    let _ = git_in(root, ["config", "user.email", "test@example.com"])?
+    let found = vein.history.detect(vault)
+    let .Tracked(t) = found else {
+        fail vein.history.GitFailed { reason: "the test repository was not detected" }
+    }
+    t.clone()
+}
+
+/// Writes a file, given relative to the vault.
+priv fn put(t: vein.history.Tracker, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(t.root, t.in_repo(path))
+    let folder = std.path.parent(full) ?? t.root.clone()
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(full, text)?
+}
+
+/// Saves a note that must have changed, and returns the commit id.
+priv fn save(
+    t: vein.history.Tracker, path: str, text: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vein.history.GitFailed, std.sys.IoError } {
+    put(t, path, text)?
+    let done = t.commit_note(path)?
+    match move done {
+        .Done { id } => id,
+        .NothingToCommit => fail vein.history.GitFailed { reason: "expected a commit" },
+    }
+}
+
+fn screen(mut l: Timeline, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw { mut v => l.draw(mut v, cols, rows) }
+    app
+}
 
 test "only lines near a change are kept" {
     let all: Vec<vein.history.DiffLine> = []
@@ -17,4 +84,58 @@ test "ages are short, and dates after a week" {
     assert age(0, 90000) == "yesterday"
     assert age(0, 259200) == "3 days ago"
     assert age(0, 9999999) == "1970-01-01"
+}
+
+test "a name replaces the message on its row" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-timeline")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let first = save(t, "a.md", "one\n")?
+        let _ = save(t, "a.md", "two\n")?
+        vein.names.set_name(t, first, "sent to editor")?
+        let l = Timeline.open(t, "a.md", 0)?
+        assert l.name() == ""
+        let app = screen(mut l, 80, 6)
+        assert app.row(1).starts_with("just now  Update ")
+        assert app.row(2).starts_with("just now  ★ sent to editor ")
+        assert !app.contains("Create")
+        l.key(t, terminal.KEY_DOWN)
+        assert l.name() == "sent to editor"
+        l.set_name(t, "printed")?
+        assert l.name() == "printed" && l.selected == 1
+        assert screen(mut l, 80, 6).row(2).starts_with("just now  ★ printed ")
+        l.set_name(t, "")?
+        assert l.name() == ""
+        assert screen(mut l, 80, 6).row(2).starts_with("just now  Create ")
+        let _ = screen(mut l, 20, 3)
+    }
+}
+
+test "history opens when the names cannot be read" {
+    let patch = no_user_settings()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-timeline")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = new_tracker(tmp.path(), "")?
+        let id = save(t, "a.md", "one\n")?
+        // A tag whose content is missing makes git refuse to list names.
+        let folder = std.path.join(t.root, ".git/refs/tags/vein")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(std.path.join(folder, id), "${"1".repeat(40)}\n")?
+        let l = Timeline.open(t, "a.md", 0)?
+        assert l.name() == ""
+        let app = screen(mut l, 80, 4)
+        assert app.contains("names cannot be read") && app.contains("just now  Create") && app.contains("+ one")
+    }
+}
+
+test "without versions there is nothing to name" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        let l = Timeline.empty()
+        assert l.name() == ""
+        l.set_name(vein.history.Tracker { root: "/v", prefix: "" }, "x")?
+        assert screen(mut l, 60, 4).contains("None yet")
+    }
 }

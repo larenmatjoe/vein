@@ -1,0 +1,168 @@
+/// Line dates: when each line of a note was last changed, from `git blame`.
+namespace vein.linedates
+
+/// Columns for the age, the bar beside recent lines, and the space after it.
+const AGE_COLS: u64 = 12
+const LEFT_COLS: u64 = 14
+/// Lines changed within this many seconds stand out.
+const RECENT: i64 = 86400
+
+/// One line of a note, as it is on disk.
+@derive(Eq, Show)
+pub struct DatedLine {
+    /// The line without its line end.
+    pub text: str
+    /// The full id of the commit that last changed the line; only zeros when not recorded yet.
+    pub id: str
+    /// When that was, in seconds since 1970 (UTC).
+    pub time: i64
+    pub recorded: bool
+}
+
+// --- Asking git --------------------------------------------------------------------------------
+
+/// Every line of the note at `path` (relative to the vault), with the commit that last changed it.
+pub fn line_dates(
+    t: vein.history.Tracker, path: str,
+) -> Vec<DatedLine> needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    // The options turn off settings that would skip commits, or show converted text.
+    let out: str = try {
+        vein.history.git_ok(
+            t.root,
+            ["blame", "--porcelain", "--ignore-revs-file=", "--no-textconv", "--", t.in_repo(path)],
+            vein.history.READ_LIMIT_NS,
+        )?
+    } catch {
+        vein.history.GitFailed { reason } => fail vein.history.GitFailed { reason: plain_reason(reason) },
+    }
+    parse(out)
+}
+
+/// Says in plain words why git has no dates for a note.
+priv fn plain_reason(reason: str) -> str {
+    if reason.starts_with("git blame failed: no such path") || reason.starts_with("git blame failed: no such ref: HEAD") {
+        return "git has not recorded this note yet"
+    }
+    if reason.starts_with("git blame failed: Cannot lstat") { return "the note is not on disk" }
+    reason.clone()
+}
+
+/// Reads git's answer. Each line of the note comes as "ID NUMBERS", then details of the commit if
+/// it is the first line from it, then a tab and the text. Only the order tells these apart: the
+/// text may look like anything.
+fn parse(out: str) -> Vec<DatedLine> {
+    let found: Vec<DatedLine> = []
+    let times: Map<str, i64> = Map.new()
+    let id = ""
+    for line in out.split("\n") {
+        if line.starts_with("\t") {
+            let text = line[1..].clone()
+            found.push(DatedLine {
+                text: vein.history.without_end(text, "\r"),
+                id: id.clone(),
+                time: times.lookup(id) ?? 0,
+                recorded: !id.replace("0", "").is_empty(),
+            })
+            id = ""
+        } else if id.is_empty() {
+            id = line.split(" ")[0].clone()
+        } else if line.starts_with("committer-time ") {
+            times.insert(id.clone(), std.text.parse_i64(line[15..]) ?? 0)
+        }
+    }
+    found
+}
+
+// --- The screen --------------------------------------------------------------------------------
+
+/// One row on screen: part of a line. `age` is empty except where a run of lines begins.
+priv struct Row { age: str, recent: bool, text: str }
+
+pub struct LineDates {
+    pub path: str
+    priv lines: Vec<DatedLine>
+    /// The lines cut to `width` columns; made again when the width changes.
+    priv rows: Vec<Row>
+    priv width: u64
+    priv top: u64
+    priv height: u64
+    /// Seconds since 1970, when the screen was opened.
+    priv now: i64
+}
+
+pub fn LineDates.empty() -> LineDates {
+    LineDates { path: "", lines: [], rows: [], width: 0, top: 0, height: 1, now: 0 }
+}
+
+/// Asks git for the dates once, so scrolling and drawing never wait for it.
+pub fn LineDates.open(
+    t: vein.history.Tracker, path: str, now: i64,
+) -> LineDates needs { std.sys.Env, std.sys.Process } fails { vein.history.GitFailed } {
+    let l = LineDates.empty()
+    l.path = path.clone()
+    l.lines = line_dates(t, path)?
+    l.now = now
+    l
+}
+
+/// The highest row that can be on top without leaving empty rows at the end.
+priv fn LineDates.last_top(l: LineDates) -> u64 {
+    if l.rows.len() > l.height { l.rows.len() - l.height } else { 0 }
+}
+
+/// Handles a scrolling key. The app handles leaving.
+pub fn LineDates.key(mut l: LineDates, code: u32) {
+    let page = std.num.max(l.height, 2) - 1
+    if code == terminal.KEY_UP {
+        if l.top > 0 { l.top -= 1 }
+    } else if code == terminal.KEY_DOWN {
+        l.top += 1
+    } else if code == terminal.KEY_PAGE_UP {
+        l.top = if l.top > page { l.top - page } else { 0 }
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        l.top += page
+    } else if code == terminal.KEY_HOME {
+        l.top = 0
+    } else if code == terminal.KEY_END {
+        l.top = l.last_top()
+    }
+    l.top = std.num.min(l.top, l.last_top())
+}
+
+priv fn LineDates.layout(mut l: LineDates, width: u64) {
+    l.width = width
+    l.rows.clear()
+    for i in 0..l.lines.len() {
+        let line = l.lines[i].clone()
+        let age = ""
+        if i == 0 || l.lines[i - 1].id != line.id {
+            age = if line.recorded { vein.timeline.age(line.time, l.now) } else { "unrecorded" }
+        }
+        let recent = !line.recorded || l.now - line.time < RECENT
+        for part in vein.editor.wrapped(line.text, width) {
+            l.rows.push(Row { age: age, recent: recent, text: part.clone() })
+            age = ""
+        }
+    }
+}
+
+pub fn LineDates.draw<Msg>(mut l: LineDates, mut v: tui.View<Msg>, cols: u16, rows: u16) {
+    let width = if cols.to_u64() > LEFT_COLS { cols.to_u64() - LEFT_COLS } else { 1 }
+    if width != l.width { l.layout(width) }
+    l.height = std.num.max(rows.to_u64(), 1)
+    l.top = std.num.min(l.top, l.last_top())
+    let quiet = v.theme.quiet.foreground
+    let accent = v.theme.accent.foreground
+    v.col(width: .Fill, height: .fixed(rows), clip: true) { mut v =>
+        if l.rows.is_empty() { v.text("This note is empty.", foreground: quiet) }
+        for i in l.top..std.num.min(l.top + l.height, l.rows.len()) {
+            let row = l.rows[i]
+            let left = "${row.age}${" ".repeat(AGE_COLS - std.num.min(row.age.str_width(), AGE_COLS))}"
+            v.rich { mut v =>
+                v.span(left, foreground: if row.recent { accent } else { quiet })
+                v.span(if row.recent { "▎ " } else { "  " }, foreground: accent)
+                v.span(row.text)
+            }
+        }
+    }
+}
