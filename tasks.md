@@ -43,7 +43,7 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 - [x] 3.3 Backlink index, updated on save
 - [x] 3.4 Backlinks pane
 - [x] 3.5 Follow the link under the cursor; offer to create missing notes
-- [ ] 3.6 Full-text search (module done, no screen yet)
+- [x] 3.6 Full-text search
 - [ ] 3.7 Markdown preview
 
 ## Phase 4: Polish

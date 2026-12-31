@@ -304,3 +304,25 @@ test "backlinks show, open, and follow what is saved" {
         assert a.focus is .Editor
     }
 }
+
+test "search opens the note at the match, and asks about unsaved changes first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        pick(mut a, "home")
+        typed(mut a, "x")
+        ctrl_key(mut a, 'f')
+        assert screen(mut a).contains("Unsaved changes are not searched")
+        a.event(terminal.Event.Paste { span: std.bytes.Span { off: 0, len: 3 } }, std.bytes.of_str("BAC"))
+        typed(mut a, "k")
+        assert screen(mut a).contains("blood.md:5")
+        assert a.editor.text() == "xhome\n"
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.open == "home/todo.md"
+        press(mut a, 's', 0)
+        assert a.open == "blood.md"
+        assert a.editor.caret() == 17
+        ctrl_key(mut a, 'f')
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.open == "blood.md" && a.screen is .Main
+    }
+}

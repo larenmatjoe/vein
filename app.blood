@@ -8,6 +8,10 @@ pub enum Msg { Noop }
 @derive(Copy, Eq)
 pub enum Focus { Tree, Editor, Backlinks }
 
+/// What fills the window.
+@derive(Copy, Eq)
+pub enum Screen { Main, History, Search }
+
 /// Where to put the cursor in a note.
 @derive(Eq)
 pub enum At { Start, Heading { text: str }, Line { text: str }, Offset { byte: u64 } }
@@ -51,9 +55,9 @@ pub struct App {
     pub editor: vein.editor.Editor
     pub status: str
     pub tracking: Tracking
-    /// The history screen, and whether it is showing.
+    pub screen: Screen
     pub timeline: vein.timeline.Timeline
-    pub in_history: bool
+    pub finder: vein.finder.Finder
     priv closed: Set<str>
     priv rows: Vec<TreeRow>
     priv selected: u64
@@ -76,7 +80,7 @@ pub fn App.new(move vault: vein.vault.Vault) -> App {
         vault: vault, focus: .Tree, modal: .None, open: "", loaded: "",
         editor: vein.editor.Editor.new(""), status: status, closed: Set.new(), rows: [], selected: 0,
         tracking: .Off { reason: "changes are not tracked" }, timeline: vein.timeline.Timeline.empty(),
-        in_history: false, tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
+        screen: .Main, finder: vein.finder.Finder.empty(), tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
         links: vein.links.LinkIndex.new(), backlinks: [], backlink: 0,
     }
     a.rows = tree_rows(a.vault.notes, a.closed)
@@ -306,7 +310,7 @@ priv fn App.show_history(mut a: App) needs { std.sys.Clock, std.sys.Fs } {
             let now = std.sys.Clock.wall().ns / 1_000_000_000
             try {
                 a.timeline = vein.timeline.Timeline.open(tracker, a.open, now)?
-                a.in_history = true
+                a.screen = .History
                 a.status = ""
             } catch {
                 vein.history.GitFailed { reason } => a.status = "No history: $reason"
@@ -317,7 +321,7 @@ priv fn App.show_history(mut a: App) needs { std.sys.Clock, std.sys.Fs } {
 
 priv fn App.timeline_key(mut a: App, code: u32) -> tui.Action needs { std.sys.Fs } {
     if code == terminal.KEY_ESCAPE {
-        a.in_history = false
+        a.screen = .Main
         return .Redraw
     }
     let .On { tracker } = a.tracking else { return .None }
@@ -340,7 +344,7 @@ priv fn App.restore(mut a: App, t: vein.history.Tracker) needs { std.sys.Fs } {
             return
         }
     }
-    a.in_history = false
+    a.screen = .Main
     a.focus = .Editor
     if a.editor.text() == text {
         a.status = "That version is the same as your text"
@@ -348,6 +352,31 @@ priv fn App.restore(mut a: App, t: vein.history.Tracker) needs { std.sys.Fs } {
     }
     a.editor.replace_all(text)
     a.status = "Restored. Ctrl+S keeps it, Ctrl+Z takes it back."
+}
+
+// --- Search ------------------------------------------------------------------------------------
+
+/// Searches the notes as they are on disk, so not the unsaved changes.
+priv fn App.show_search(mut a: App) needs { std.sys.Fs } {
+    a.status = if a.is_unsaved() { "Unsaved changes are not searched" } else { "" }
+    try { a.vault.refresh()? } catch { std.sys.IoError { kind, .. } => a.status = "Could not list notes: ${io_reason(kind)}" }
+    a.list_changed()
+    a.finder = vein.finder.Finder.open(a.vault)
+    a.screen = .Search
+}
+
+priv fn App.finder_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs } {
+    let place: Option<vein.finder.Place> = if code == terminal.KEY_ENTER { a.finder.choice() } else { .None }
+    if code != terminal.KEY_ESCAPE && place is .None {
+        a.finder.key(code, mods, kind)
+        return .Redraw
+    }
+    a.screen = .Main
+    a.status = ""
+    // The texts of all notes are not needed any more.
+    a.finder = vein.finder.Finder.empty()
+    if place is .Some(p) { return a.leave(Next.Open { path: p.path.clone(), at: .Offset { byte: p.offset } }) }
+    .Redraw
 }
 
 // --- Links -------------------------------------------------------------------------------------
@@ -585,11 +614,16 @@ pub fn App.event(
     // Ctrl+C would otherwise quit at once and lose unsaved text.
     if ctrl(ev, 'q') || ctrl(ev, 'c') {
         a.modal = .None
-        a.in_history = false
+        a.screen = .Main
         return a.leave(Next.Quit)
     }
     if !(a.modal is .None) { return a.modal_key(code, mods, kind) }
-    if a.in_history { return a.timeline_key(code) }
+    if a.screen is .History { return a.timeline_key(code) }
+    if a.screen is .Search { return a.finder_key(code, mods, kind) }
+    if ctrl(ev, 'f') {
+        a.show_search()
+        return .Redraw
+    }
     if ctrl(ev, 'g') {
         a.show_history()
         return .Redraw
@@ -627,13 +661,17 @@ pub fn App.event(
 }
 
 priv fn App.paste(mut a: App, text: str) -> tui.Action {
+    if a.screen is .Search {
+        a.finder.paste(text)
+        return .Redraw
+    }
     match a.modal {
         .Pick => {
             a.input.paste(text)
             a.update_picks()
         }
         .NewNote => { a.input.paste(text) }
-        .None => if (a.focus is .Editor) && !a.in_history { a.editor.paste(text) },
+        .None => if (a.focus is .Editor) && (a.screen is .Main) { a.editor.paste(text) },
         _ => return .None
     }
     .Redraw
@@ -643,14 +681,26 @@ priv fn App.paste(mut a: App, text: str) -> tui.Action {
 
 /// Rows used by the title and the status bar.
 const CHROME_ROWS: u16 = 2
-const KEYS: str = "^S save  ^G history  ^P open  ^N new  ^Q quit"
+const KEYS: str = "^S save  ^P open  ^N new  ^F find  ^O link  ^G history  ^Q quit"
 
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let rows = if v.rows > CHROME_ROWS { v.rows - CHROME_ROWS } else { 1 }
     let tree_cols = std.num.min(30, v.cols / 3)
     let edit_cols = if v.cols > tree_cols + 2 { v.cols - tree_cols - 2 } else { 1 }
     let quiet = v.theme.quiet.foreground
-    if a.in_history {
+    if a.screen is .Search {
+        v.col(tui.Box.fill()) { mut v =>
+            v.text("Search all notes", bold: true)
+            let cols = v.cols
+            a.finder.draw(mut v, cols, rows)
+            v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+                v.text_untrusted(a.status, width: .Fill)
+                v.text("↑↓ choose  Enter open  Esc back", foreground: quiet)
+            }
+        }
+        return
+    }
+    if a.screen is .History {
         v.col(tui.Box.fill()) { mut v =>
             v.text_untrusted("History: ${a.open}", bold: true)
             let cols = v.cols
