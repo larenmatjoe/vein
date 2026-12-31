@@ -10,7 +10,7 @@ pub enum Focus { Tree, Editor, Backlinks }
 
 /// What fills the window.
 @derive(Copy, Eq)
-pub enum Screen { Main, Preview, History, LineDates, Search, Help }
+pub enum Screen { Main, Preview, History, LineDates, Search, Tasks, Help }
 
 /// Where to put the cursor in a note.
 @derive(Eq)
@@ -66,6 +66,7 @@ pub struct App {
     pub timeline: vein.timeline.Timeline
     pub line_dates: vein.linedates.LineDates
     pub finder: vein.finder.Finder
+    pub todo: vein.todo.Todo
     pub preview: vein.preview.Preview
     priv closed: Set<str>
     priv rows: Vec<TreeRow>
@@ -96,7 +97,7 @@ pub fn App.new(move vault: vein.vault.Vault) -> App {
         vault: vault, focus: .Tree, modal: .None, open: "", loaded: "",
         editor: vein.editor.Editor.new(""), status: status, closed: Set.new(), rows: [], selected: 0,
         tracking: .Off { reason: "changes are not tracked" }, timeline: vein.timeline.Timeline.empty(),
-        line_dates: vein.linedates.LineDates.empty(),
+        line_dates: vein.linedates.LineDates.empty(), todo: vein.todo.Todo.empty(),
         screen: .Main, finder: vein.finder.Finder.empty(), preview: vein.preview.Preview.empty(), tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
         links: vein.links.LinkIndex.new(), backlinks: [], backlink: 0,
         offers: [], offered: 0, tags: [], tag_counts: Map.new(),
@@ -413,6 +414,91 @@ priv fn App.restore(mut a: App, t: vein.history.Tracker) needs { std.sys.Fs } {
     a.status = "Restored. Ctrl+S keeps it, Ctrl+Z takes it back."
 }
 
+// --- Tasks -------------------------------------------------------------------------------------
+
+/// Lists the tasks of the notes as they are on disk.
+priv fn App.show_tasks(mut a: App) needs { std.sys.Clock, std.sys.Fs } {
+    a.status = if a.is_unsaved() { "Unsaved changes are not listed" } else { "" }
+    try { a.vault.refresh()? } catch { std.sys.IoError { kind, .. } => a.status = "Could not list notes: ${io_reason(kind)}" }
+    a.list_changed()
+    a.todo = vein.todo.Todo.open(a.vault, local_day())
+    a.screen = .Tasks
+}
+
+priv fn App.tasks_key(
+    mut a: App, code: u32,
+) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if code == ' ' || code == 'x' || code == 'X' {
+        if a.todo.choice() is .Some(task) { a.tick(task) }
+        return .Redraw
+    }
+    let task: Option<vein.todo.Task> = if code == terminal.KEY_ENTER { a.todo.choice() } else { .None }
+    if code != terminal.KEY_ESCAPE && task is .None {
+        a.todo.key(code)
+        return .Redraw
+    }
+    a.screen = .Main
+    a.status = ""
+    a.todo = vein.todo.Todo.empty()
+    if task is .Some(t) { return a.leave(Next.Open { path: t.path.clone(), at: .Offset { byte: t.item.offset } }) }
+    .Redraw
+}
+
+/// Ticks a task in its note, or unticks it, and records that.
+priv fn App.tick(mut a: App, task: vein.todo.Task) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = task.path.clone()
+    if path == a.open && a.is_unsaved() {
+        a.status = "Save your changes to $path first"
+        return
+    }
+    let text: str = try { a.vault.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            a.status = "Not changed: ${io_reason(kind)}"
+            return
+        }
+        std.Malformed { .. } => {
+            a.status = "Not changed: the note is not UTF-8 text"
+            return
+        }
+    }
+    let .Some(next) = vein.todo.toggled(text, task.item) else {
+        a.todo.update(path, text)
+        a.status = "The note has changed, so the list was read again"
+        return
+    }
+    // As when saving: what is on disk goes into the history before it is replaced.
+    if a.tracking is .On { tracker } { let _ = tracker.commit_note(path) catch { vein.history.GitFailed { .. } => .NothingToCommit } }
+    let result: vein.vault.SaveResult = try { a.vault.save(path, next, text, false)? } catch {
+        std.sys.IoError { kind, .. } => {
+            a.status = "Not changed: ${io_reason(kind)}"
+            return
+        }
+    }
+    match result {
+        .Saved | .Unchanged => {}
+        .ChangedOnDisk => {
+            a.status = "Not changed: another program just wrote to $path"
+            return
+        }
+        .IsLink => {
+            a.status = "Not changed: this note is a symbolic link"
+            return
+        }
+    }
+    a.todo.update(path, next)
+    a.status = if task.item.done { "Open again" } else { "Done" }
+    if a.tracking is .On { tracker } {
+        try { let _ = tracker.commit_note(path)? } catch {
+            vein.history.GitFailed { reason } => a.status = "Changed, but not recorded: $reason"
+        }
+    }
+    if path == a.open {
+        a.editor.replace_all(next)
+        a.loaded = next
+        a.relink()
+    }
+}
+
 // --- Search ------------------------------------------------------------------------------------
 
 /// Searches the notes as they are on disk, so not the unsaved changes.
@@ -686,11 +772,15 @@ priv fn App.delete(mut a: App, path: str) needs { std.sys.Env, std.sys.Fs, std.s
 
 // --- Daily note and tags -----------------------------------------------------------------------
 
+/// Today's date where the user is, in days since 1970-01-01.
+priv fn local_day() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    (now.ns / 1_000_000_000 + (std.sys.Clock.zone_offset(now) ?? 0)) / 86400
+}
+
 /// Opens today's note, making it if needed.
 priv fn App.open_today(mut a: App) -> tui.Action needs { std.sys.Clock, std.sys.Fs } {
-    let now = std.sys.Clock.wall()
-    let seconds = now.ns / 1_000_000_000 + (std.sys.Clock.zone_offset(now) ?? 0)
-    let path = "journal/${std.time.civil_from_days(seconds / 86400)}.md"
+    let path = "journal/${std.time.civil_from_days(local_day())}.md"
     try { a.vault.refresh()? } catch { std.sys.IoError { .. } => {} }
     if a.vault.notes.contains(path) { return a.leave(Next.Open { path: path, at: .Start }) }
     a.create(path)
@@ -959,6 +1049,7 @@ pub fn App.event(
         return .Redraw
     }
     if a.screen is .Search { return a.finder_key(code, mods, kind) }
+    if a.screen is .Tasks { return a.tasks_key(code) }
     if code == terminal.KEY_F1 {
         a.screen = .Help
         return .Redraw
@@ -970,6 +1061,10 @@ pub fn App.event(
     if ctrl(ev, 'd') { return a.open_today() }
     if ctrl(ev, 't') {
         a.show_tags()
+        return .Redraw
+    }
+    if ctrl(ev, 'k') {
+        a.show_tasks()
         return .Redraw
     }
     if ctrl(ev, 'f') {
@@ -1101,6 +1196,18 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
                 v.text_untrusted(a.status, width: .Fill)
                 v.text("↑↓ choose  Enter open  Esc back", foreground: quiet)
+            }
+        }
+        return
+    }
+    if a.screen is .Tasks {
+        v.col(tui.Box.fill()) { mut v =>
+            v.text("Tasks in all notes", bold: true)
+            let cols = v.cols
+            a.todo.draw(mut v, cols, rows)
+            v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+                v.text_untrusted(a.status, width: .Fill)
+                v.text("Space tick  Enter open  A show done  Esc back", foreground: quiet)
             }
         }
         return

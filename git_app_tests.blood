@@ -232,3 +232,48 @@ test "a version can be named, and line dates shown, from the history" {
         assert a.screen is .Main
     }
 }
+
+test "ticking a task changes one character and records it, also in the open note" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), true)?
+        let note = std.path.join(tmp.path(), "a.md")
+        put(note, "one\n- [ ] call Ada\n")?
+        pick(mut a, "a")
+        ctrl_key(mut a, 'k')
+        assert screen(mut a).contains("[ ] call Ada")
+        press(mut a, ' ', 0)
+        assert disk(note)? == "one\n- [x] call Ada\n"
+        assert a.editor.text() == "one\n- [x] call Ada\n" && !a.is_unsaved()
+        assert git(tmp.path(), ["show", "HEAD:a.md"])? == "one\n- [x] call Ada\n"
+        assert git(tmp.path(), ["show", "HEAD~1:a.md"])? == "one\n- [ ] call Ada\n"
+        assert git(tmp.path(), ["status", "--porcelain"])? == ""
+    }
+}
+
+test "a task is not ticked in a note with unsaved changes, or one that changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        put("/v/a.md", "- [ ] call Ada\n")?
+        let a = App.new(vein.vault.Vault.open("/v")?)
+        pick(mut a, "a")
+        typed(mut a, "x")
+        ctrl_key(mut a, 'k')
+        press(mut a, ' ', 0)
+        assert screen(mut a).contains("Save your changes")
+        assert disk("/v/a.md")? == "- [ ] call Ada\n"
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        ctrl_key(mut a, 'z')
+        assert !a.is_unsaved()
+        ctrl_key(mut a, 'k')
+        put("/v/a.md", "new\n- [ ] call Ada\n")?
+        press(mut a, ' ', 0)
+        assert disk("/v/a.md")? == "new\n- [ ] call Ada\n"
+        press(mut a, ' ', 0)
+        assert disk("/v/a.md")? == "new\n- [x] call Ada\n"
+        press(mut a, 'a', 0)
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.screen is .Main && a.open == "a.md"
+    }
+}

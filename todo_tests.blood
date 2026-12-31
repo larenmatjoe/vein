@@ -351,3 +351,17 @@ test "every small size and any text can be drawn" {
         }
     }
 }
+
+test "the box is found whatever spaces follow it" {
+    let found: u64 = 0
+    for gap in [" ", "  ", "     ", "\t", " \t "] {
+        for lead in ["- ", "  - ", "> - ", "1. ", "-   "] {
+            let text = "$lead[ ]${gap}call Ada\n"
+            for item in find_tasks(text) {
+                assert (toggled(text, item) ?? "") == "$lead[x]${gap}call Ada\n"
+                found += 1
+            }
+        }
+    }
+    assert found == 25
+}
