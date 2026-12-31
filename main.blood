@@ -10,7 +10,13 @@ pub fn State.new(move text: str) -> State {
     State { editor: tui.TextInputState.multiline().with_text(move text), status: "ready" }
 }
 
+/// Rows used by everything except the editor: the title, the status and the key hints.
+const CHROME_ROWS: u16 = 3
+
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    // The input only follows its cursor when told how big it is.
+    let rows = if v.rows > CHROME_ROWS { v.rows - CHROME_ROWS } else { 1 }
+    s.editor.sync_scroll(v.cols, rows)
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         v.text("vein", .{ bold: true })
         tui.text_input_themed(mut v, "editor", mut s.editor, "Start writing", height: .Fill)

@@ -1,0 +1,31 @@
+/// The editor screen, drawn in memory.
+namespace vein
+
+fn long_note(lines: u64) -> str {
+    let text = ""
+    for i in 0..lines { text.push("line $i has [[a link]] and some ordinary words in it\n") }
+    text
+}
+
+test "enter starts a new line and typing shows on screen" {
+    let s = State.new("one")
+    let app = tui.TestApp.new<Msg>(60, 12)
+    edit_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    edit_key(mut s, 'x', 0, terminal.KEY_PRESS)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.editor.text() == "one\nx"
+    assert app.contains("one")
+}
+
+test "a 5000-line note shows the line being edited, also after a resize" {
+    let s = State.new(long_note(5000))
+    let app = tui.TestApp.new<Msg>(80, 24)
+    for _i in 0..5u64 { edit_key(mut s, 'z', 0, terminal.KEY_PRESS) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("line 4999")
+    assert app.contains("zzzzz")
+    app.resize(80, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("zzzzz")
+    assert app.contains("^Q quit")
+}
