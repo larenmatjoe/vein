@@ -310,3 +310,28 @@ test "a deleted note is listed and brought back, without replacing anything" {
         assert a.screen is .Activity
     }
 }
+
+test "P in the preview makes a PDF of the text in the editor, and asks before replacing one" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), true)?
+        let pdf = std.path.join(tmp.path(), "a.pdf")
+        pick(mut a, "a")
+        ctrl_key(mut a, 'e')
+        press(mut a, 'p', 0)
+        assert screen(mut a).contains("Made a.pdf")
+        assert std.bytes.starts_with(std.sys.Fs.read(pdf)?, "%PDF")
+        put(pdf, "mine")?
+        press(mut a, 'p', 0)
+        assert screen(mut a).contains("Replace the PDF?")
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert disk(pdf)? == "mine"
+        press(mut a, 'p', 0)
+        press(mut a, 'y', 0)
+        assert std.bytes.starts_with(std.sys.Fs.read(pdf)?, "%PDF")
+        // The PDF is not recorded.
+        assert git(tmp.path(), ["status", "--porcelain"])?.contains("?? a.pdf")
+    }
+}

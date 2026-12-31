@@ -39,6 +39,8 @@ pub enum Modal {
     Delete { path: str }
     /// Choose a tag to search for.
     Tags
+    /// There already is a file with the PDF's name.
+    ReplacePdf
     /// `input` holds the name for the version selected in the history.
     NameVersion
     /// A link names a note that does not exist.
@@ -514,6 +516,25 @@ priv fn App.restore(mut a: App, t: vein.history.Tracker) needs { std.sys.Fs } {
     }
     a.editor.replace_all(text)
     a.status = "Restored. Ctrl+S keeps it, Ctrl+Z takes it back."
+}
+
+// --- PDF export --------------------------------------------------------------------------------
+
+/// Makes a PDF of the text in the editor beside the note. Asks before replacing a file.
+priv fn App.export_pdf(mut a: App, replace: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pdf = vein.export.pdf_path(a.open)
+    let full = a.vault.full_path(pdf)
+    try {
+        if !replace && std.sys.Fs.exists(full)? {
+            a.modal = .ReplacePdf
+            return
+        }
+        vein.export.to_pdf(a.vault.root, a.open, a.editor.text(), full)?
+        a.status = "Made $pdf"
+    } catch {
+        vein.export.ExportFailed { reason } => a.status = "No PDF made: $reason"
+        std.sys.IoError { kind, .. } => a.status = "No PDF made: ${io_reason(kind)}"
+    }
 }
 
 // --- Tasks -------------------------------------------------------------------------------------
@@ -1089,6 +1110,14 @@ priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action n
             a.modal = .Delete { path: path }
             .None
         }
+        .ReplacePdf => {
+            if code == 'y' || code == 'Y' {
+                a.export_pdf(true)
+                return .Redraw
+            }
+            a.modal = .ReplacePdf
+            .None
+        }
         .NameVersion => {
             if code == terminal.KEY_ENTER {
                 a.name_version()
@@ -1194,6 +1223,10 @@ pub fn App.event(
             a.screen = .Main
             return .Redraw
         }
+        if code == 'p' || code == 'P' {
+            a.export_pdf(false)
+            return .Redraw
+        }
         return if a.preview.key(code) { .Redraw } else { .None }
     }
     if ctrl(ev, 'e') {
@@ -1202,6 +1235,7 @@ pub fn App.event(
         } else {
             a.preview.show(a.editor.text())
             a.screen = .Preview
+            a.status = ""
         }
         return .Redraw
     }
@@ -1253,29 +1287,31 @@ priv fn App.paste(mut a: App, text: str) -> tui.Action {
 
 // --- Drawing -----------------------------------------------------------------------------------
 
-const HELP: [str; 18] = [
+const HELP: [str; 19] = [
     "Ctrl+S  save, and record a version",
-    "Ctrl+G  history: compare and restore versions",
-    "Ctrl+E  preview",
     "Ctrl+Z  undo           Ctrl+Y  redo",
-    "[[      link to a note: arrows choose, Enter accepts",
-    "Ctrl+O  follow the link under the cursor",
-    "Ctrl+B  choose a note that links here",
+    "Ctrl+N  new note       Ctrl+D  today's note",
     "Ctrl+P  open a note by name",
     "Ctrl+F  search the text of all notes",
     "Ctrl+T  find notes by #tag",
-    "Ctrl+N  new note       Ctrl+D  today's note",
+    "Ctrl+K  tasks: every \"- [ ]\" in your notes",
+    "[[      link to a note: arrows choose, Enter accepts",
+    "Ctrl+O  follow the link under the cursor",
+    "Ctrl+B  choose a note that links here",
     "Ctrl+R  rename a note, and the links to it",
     "Delete  delete the note selected in the list",
+    "Ctrl+E  preview, and there  P  make a PDF",
+    "Ctrl+G  history: compare, restore and name versions",
+    "        there  L  when each line last changed",
+    "               A  all notes, and deleted ones",
     "Tab     from the list to the note",
-    "Esc     from the note to the list",
+    "Esc     from the note to the list, or back",
     "Ctrl+Q  quit",
-    "To bring back a deleted note, make one with the",
-    "same name and open its history.",
 ]
 
 /// Rows used by the title and the status bar.
 const CHROME_ROWS: u16 = 2
+const PREVIEW_KEYS: str = "P make a PDF  Esc back"
 const KEYS: str = "F1 help  ^S save  ^P open  ^F find  ^E view  ^G history  ^Q quit"
 
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
@@ -1393,7 +1429,8 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             let message = if a.status.is_empty() { idle } else { a.status.clone() }
             v.text_untrusted(message, width: .Fill)
             // A long message, such as why a commit failed, matters more than the hints.
-            if message.str_width() + 2 + KEYS.str_width() <= v.cols.to_u64() { v.text(KEYS, foreground: quiet) }
+            let keys = if a.screen is .Preview { PREVIEW_KEYS } else { KEYS }
+            if message.str_width() + 2 + keys.str_width() <= v.cols.to_u64() { v.text(keys, foreground: quiet) }
         }
         a.draw_modal(mut v)
     }
@@ -1495,6 +1532,10 @@ priv fn App.draw_modal(mut a: App, mut v: tui.View<Msg>) {
                 v.text("It cannot be brought back: changes are not tracked.", foreground: v.theme.warn.foreground)
             }
             v.text("Y delete   Esc cancel", bold: true)
+        }
+        .ReplacePdf => tui.kit.modal(mut v, "pdf", "Replace the PDF?", width: width) { mut v =>
+            v.text_untrusted("${vein.export.pdf_path(a.open)} already exists.", wrap: true, width: .Fill)
+            v.text("Y replace it   Esc cancel", bold: true)
         }
         .NameVersion => tui.kit.modal(mut v, "name", "Name this version", width: width) { mut v =>
             v.text_untrusted("> ${a.input.text()}▏")
