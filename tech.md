@@ -10,7 +10,7 @@
 | Writing git | installed `git` program | No commit-writing function found in Blood's package |
 | Comparing versions | `diff` | First-party line diffs and patches |
 | Fuzzy matching | `fuzzy` | First-party, made for pickers |
-| Markdown preview | `md` | `md.to_ansi(text, width)` renders for terminals |
+| Markdown preview | `md` | `md.parse_events` gives the structure, which we draw in theme colours. `md.to_ansi` has fixed colours and loses what is code |
 | Wiki links | our own code | None of the `md` functions we looked at mention wiki links |
 
 ### Considered and not used
@@ -53,7 +53,7 @@ official address and commit.
 | Can the TUI run `git` without disturbing the screen? | Yes |
 | Which capabilities are needed? | Recorded in `package.blood` |
 | Does the `git` package read repositories made by git 2.56.1? | Yes, tested with real repositories |
-| Can `md.to_ansi` be shown inside a `tui` pane? | Not tested; needed for 3.7 |
+| Can `md.to_ansi` be shown inside a `tui` pane? | Not needed: the preview reads parser events instead |
 
 Vein therefore has its own editor (`editor.blood`). It does not use `ui.doc.Document`, which keeps
 only 64 undo steps and does not group typed letters.

@@ -3,6 +3,19 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2026-12-31: Phase 3 finished
+
+Links, backlinks, full-text search and a Markdown preview. 184 tests pass, and every feature was
+used in the built program on real files.
+
+- **How it was built:** two agents made the search and preview screens in their own worktrees, while
+  links and backlinks went into the main app. Each screen was then reviewed and connected.
+- **Speed (release build):** under 1 ms per key when searching 1,000 notes of 100 lines, and about
+  2 ms to render a 5,000-line note.
+- **Line breaks:** the preview keeps single line breaks, as Obsidian does by default.
+- **Known gap:** links and backlinks are read at startup and on save, so changes made by other
+  programs show up after a restart.
+
 ## 2026-12-31: Phase 2 finished
 
 Every save is now a git commit, and old versions can be viewed, compared and restored. 135 tests

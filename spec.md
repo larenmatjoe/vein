@@ -58,6 +58,7 @@ still opens the vault, with tracking off and the status bar saying so.
 | `Ctrl+O` | Follow the link under the cursor | 3 |
 | `Ctrl+F` | Search the text of all notes | 3 |
 | `Ctrl+E` | Toggle Markdown preview | 3 |
+| `Ctrl+B` | Choose a backlink | 3 |
 
 ## Rules
 
@@ -76,6 +77,15 @@ still opens the vault, with tracking off and the status bar saying so.
 - If several notes share a name, Vein lets you pick.
 - Following a link to a missing note offers to create it.
 - Links inside code blocks and inline code are ignored.
+
+### Search
+- Ignores ASCII case, shows one result per line of a note, and stops at 200 with a message.
+- Searches the notes as saved on disk, and says so when there are unsaved changes.
+
+### Preview
+- Shows the text in the editor, saved or not. It cannot be edited or followed from.
+- Single line breaks are kept, unlike standard Markdown.
+- Not shown: footnotes, callouts, maths, tags, code colours and link addresses.
 
 ### Git
 - Saving writes the file first, then commits only that file.
