@@ -78,10 +78,27 @@ database, no lock-in. Every save is recorded in git, so you can look back, compa
 
 ## Installation
 
+### Download
+
+For Linux on x86-64 with glibc 2.36 or newer, such as Debian 13, Ubuntu 24.04 or Fedora 45:
+
+```sh
+curl -LO https://github.com/larenmatjoe/vein/releases/download/v0.1.0/vein-0.1.0-linux-x86_64.tar.gz
+tar xzf vein-0.1.0-linux-x86_64.tar.gz
+install -Dm755 vein-0.1.0-linux-x86_64/vein ~/.local/bin/vein
+```
+
+`~/.local/bin` must be in your `PATH`. Install git to record versions, and [Typst](https://typst.app) to
+make PDFs. All versions are on the [releases page](https://github.com/larenmatjoe/vein/releases).
+
+The download does not start on NixOS or on older systems such as Rocky Linux 9. Build from source there.
+
+### Build from source
+
 Vein is written in [Blood](https://github.com/anomalyco/blood), a young language that is still changing,
 so this project uses exactly version 0.0.28.
 
-### What you need
+#### What you need
 
 | | For | How to get it |
 |---|---|---|
@@ -101,7 +118,7 @@ sudo dnf install clang git curl                     # Fedora
 curl -fsSL https://blood-lang.org/install.sh | sh
 ```
 
-### Install
+#### Build and install
 
 In the project folder:
 
@@ -116,8 +133,10 @@ times out, see [docs/tech.md](docs/tech.md#slow-connections).
 On NixOS, keep the project folder: its `.blood-env` link stops Nix from cleaning up libraries that the
 installed program uses.
 
-**To update,** get the new code and run `./install.sh` again. **To remove Vein,** delete
-`~/.local/bin/vein`. Your notes are not touched.
+### Update or remove
+
+**To update,** download the new release, or get the new code and run `./install.sh` again. **To remove
+Vein,** delete `~/.local/bin/vein`. Your notes are not touched.
 
 ## Running
 
