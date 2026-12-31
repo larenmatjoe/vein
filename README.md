@@ -189,7 +189,5 @@ make a PDF fail.
 | [spec.md](docs/spec.md) | What Vein does, in detail |
 | [architecture.md](docs/architecture.md) | How it is built |
 | [tech.md](docs/tech.md) | The tools it uses, and why |
-| [plan.md](docs/plan.md) | Goals and phases |
 | [tasks.md](docs/tasks.md) | What is done and what is left |
 | [progress.md](docs/progress.md) | What happened so far |
-| [research.md](docs/research.md) | Ideas for what to add |

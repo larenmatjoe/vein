@@ -64,5 +64,3 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 - [x] 5.5 Named versions
 - [x] 5.6 Connect all of it to the app, with keys, help and README
 - [x] 5.7 Ask for the git name and email when they are missing, and set them
-
-More options are in [research.md](research.md).
