@@ -1,0 +1,592 @@
+/// Exports a note to PDF: Markdown is turned into Typst source, and the installed `typst` program
+/// turns that into a PDF.
+///
+/// The source is written in Typst's code mode only, and everything that comes from the note is
+/// inside a string literal made by `quote`. So nothing in a note can act as Typst code.
+namespace vein.export
+
+/// How long one run of typst may take.
+pub const LIMIT_NS: u64 = 30_000_000_000
+
+/// Quotes and lists inside each other beyond this are not indented further: typst has a limit.
+priv const MAX_DEPTH: u64 = 8
+
+/// How many unreadable pictures are left out before the export gives up.
+priv const MAX_BAD_PICTURES: u64 = 20
+
+/// The largest SVG file that is looked at, in bytes.
+priv const MAX_SVG: u64 = 20_000_000
+
+/// Longer addresses are shown but cannot be clicked. Typst refuses them from 8000 characters.
+priv const MAX_ADDRESS: u64 = 2000
+
+/// Why there is no PDF: one short line for the status bar.
+@derive(Eq, Show)
+pub struct ExportFailed { pub reason: str }
+
+/// A picture file in the vault that a note may show.
+@derive(Eq, Show)
+pub struct Picture {
+    /// The address as the note has it.
+    pub dest: str
+    /// Where the file is, starting with "/", which stands for the vault folder.
+    pub path: str
+    /// What it holds, as typst calls it.
+    pub format: str
+}
+
+/// The look of the PDF, and the functions used in the generated source.
+///
+/// `box()` takes no room, but a line may be broken there. Putting it between the letters of very
+/// long words keeps them on the page.
+priv const STYLE: str = r#"
+#set page(paper: "a4", margin: 2.5cm, numbering: "1")
+#set text(size: 11pt)
+#set par(leading: 0.7em, spacing: 1.2em)
+#set heading(bookmarked: true)
+#show heading: set block(above: 1.6em, below: 0.9em)
+#set raw(tab-size: 4)
+#show raw: set text(size: 1.1em)
+#show raw.where(block: false): it => highlight(fill: luma(238), extent: 1.5pt, radius: 2pt, it)
+#show raw.where(block: true): it => block(
+  width: 100%, fill: luma(245), inset: 9pt, radius: 3pt, it,
+)
+#show link: it => underline(text(fill: rgb("1a56a8"), it))
+#show quote: set block(spacing: 1.2em)
+#show quote.where(block: true): it => block(
+  width: 100%, inset: (left: 1em, y: 0.2em), stroke: (left: 2pt + luma(200)),
+  text(fill: luma(80), it.body),
+)
+#let long-word(n) = regex("[!-~\p{Latin}\p{Greek}\p{Cyrillic}\p{M}]{" + str(n) + ",}")
+#let breakable(it) = it.text.clusters().join(box())
+#show long-word(30): breakable
+#let wiki(it) = text(fill: rgb("1a56a8"), it)
+#let faint(it) = text(fill: luma(110), it)
+#let rule() = line(length: 100%, stroke: 0.7pt + luma(190))
+#let task(done, body) = grid(
+  columns: (auto, 1fr), column-gutter: 0.5em,
+  box(width: 0.75em, height: 0.75em, radius: 1.5pt, stroke: 0.7pt + luma(90), if done {
+    place(line(start: (18%, 52%), end: (42%, 78%), stroke: 1.1pt))
+    place(line(start: (42%, 78%), end: (84%, 22%), stroke: 1.1pt))
+  }),
+  body,
+)
+#let tabular(align, ..cells) = {
+  let n = align.len()
+  set text(size: if n > 10 { 6pt } else if n > 5 { 8pt } else { 10pt })
+  show table.cell.where(y: 0): strong
+  show long-word(calc.max(3, calc.quo(60, n))): breakable
+  table(
+    columns: n, align: align, stroke: 0.5pt + luma(190), inset: if n > 10 { 3pt } else { 6pt },
+    fill: (_, y) => if y == 0 { luma(245) }, ..cells,
+  )
+}
+"#
+
+// --- Text as string literals -------------------------------------------------------------------
+
+/// A Typst string literal holding `text`. Only a quote or a backslash can end or change one, so
+/// those are escaped. Control characters have no place in a document and are left out.
+priv fn quote(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c >= 32 && !(c >= 127 && c < 160) {
+            out.push_char(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+// --- The source --------------------------------------------------------------------------------
+
+/// A quote or list around the blocks being written.
+@derive(Copy)
+priv struct Frame { kind: FrameKind, tight: bool = false, task: bool = false }
+
+@derive(Copy, Eq)
+priv enum FrameKind {
+    Quote
+    Bullets
+    Numbers
+    /// Nested too deep, so it is not written.
+    Skipped
+}
+
+priv struct Writer {
+    out: str
+    wiki: Vec<vein.preview.Wiki>
+    pictures: Vec<Picture>
+    /// The addresses of the images that are in the note.
+    wanted: Vec<str>
+    frames: Vec<Frame>
+    /// Emphasis can nest, so it counts.
+    bold: u64
+    italic: u64
+    strike: u64
+    /// The address of the open link, or `""`.
+    link: str
+    /// Images can nest in descriptions. Only the outer one counts.
+    images: u64
+    image_dest: str
+    image_text: str
+}
+
+/// Text from the parser with its wiki links as they were written.
+priv fn plain(w: Writer, bytes: [u8]) -> str {
+    let out = ""
+    vein.preview.put_links_back(bytes, true, w.wiki) { text, _link => out.push(text) }
+    out
+}
+
+/// Whether an address is safe and useful in a document that is read somewhere else.
+priv fn can_open(dest: str) -> bool {
+    let low = dest.lower()
+    dest.len() <= MAX_ADDRESS
+        && (low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:"))
+}
+
+/// Writes a piece of a line with the emphasis and link around it. Each piece is complete in itself,
+/// so emphasis cannot nest too deep for typst.
+priv fn piece(mut w: Writer, code: str) {
+    let end = ""
+    if !w.link.is_empty() {
+        w.out.push("link(${quote(w.link)},")
+        end.push(")")
+    }
+    for wrap in [(w.bold, "strong("), (w.italic, "emph("), (w.strike, "strike(")] {
+        if wrap.0 == 0 { continue }
+        w.out.push(wrap.1)
+        end.push(")")
+    }
+    w.out.push(code)
+    w.out.push(end)
+    w.out.push(";")
+}
+
+/// Writes text with the function `name`, or adds it to the description of the open image. Typst shows
+/// nothing for a tab, so it becomes spaces.
+priv fn words(mut w: Writer, name: str, text: str) {
+    if text.is_empty() { return }
+    if w.images > 0 { w.image_text.push(text) } else { piece(mut w, "$name(${quote(text.replace("\t", "    "))})") }
+}
+
+priv fn literal(mut w: Writer, name: str, bytes: [u8]) {
+    let text = plain(w, bytes)
+    words(mut w, name, text)
+}
+
+/// Shows an image, or its description when there is no picture for it.
+priv fn image(mut w: Writer) {
+    let dest = std.mem.take(mut w.image_dest)
+    let text = std.mem.take(mut w.image_text)
+    for i in 0..w.pictures.len() {
+        if w.pictures[i].dest == dest {
+            piece(mut w, "box(picture-$i)")
+            return
+        }
+    }
+    if !w.wanted.contains(dest) { w.wanted.push(dest.clone()) }
+    words(mut w, "faint", "[image: ${if text.is_empty() { dest } else { text }}]")
+}
+
+priv fn step(mut w: Writer, event: md.Inline) {
+    match event {
+        .Text { text } => {
+            let parts: Vec<(str, bool)> = []
+            vein.preview.put_links_back(text, false, w.wiki) { part, link => parts.push((part.clone(), link)) }
+            for part in parts { words(mut w, if part.1 { "wiki" } else { "text" }, part.0) }
+        },
+        .Code { text } => literal(mut w, "raw", text),
+        .Html { text } => literal(mut w, "faint", text),
+        .Autolink { kind, text, .. } => {
+            let start = match kind {
+                .Uri => "",
+                .Www => "http://",
+                .Email | .Address => "mailto:",
+            }
+            let dest = "$start${plain(w, text)}"
+            if can_open(dest) { w.link = dest }
+            literal(mut w, "text", text)
+            w.link = ""
+        },
+        .Open { tag } => match tag {
+            .Em => w.italic += 1,
+            .Strong => w.bold += 1,
+            .Del => w.strike += 1,
+        },
+        .Close { tag } => match tag {
+            .Em => w.italic = w.italic.saturating_sub(1),
+            .Strong => w.bold = w.bold.saturating_sub(1),
+            .Del => w.strike = w.strike.saturating_sub(1),
+        },
+        .Link { dest, .. } => {
+            let full = plain(w, dest)
+            if can_open(full) { w.link = full }
+        },
+        .EndLink => w.link = "",
+        .Image { dest, .. } => {
+            if w.images == 0 { w.image_dest = plain(w, dest) }
+            w.images += 1
+        },
+        .EndImage => {
+            w.images = w.images.saturating_sub(1)
+            if w.images == 0 { image(mut w) }
+        },
+        // Markdown joins lines at a single break. Notes are written line by line, so keep them.
+        .Break { .. } => if w.images > 0 { w.image_text.push(" ") } else { w.out.push("linebreak();") },
+    }
+}
+
+/// Writes the text of a paragraph, heading or table cell as one block of code.
+priv fn inline(mut w: Writer, mut inlines: md.Inlines, text: [u8], cell: bool) {
+    w.bold = 0
+    w.italic = 0
+    w.strike = 0
+    w.link = ""
+    w.images = 0
+    w.out.push("{")
+    if cell {
+        inlines.parse_cell(text) { event => step(mut w, event) }
+    } else {
+        inlines.parse(text) { event => step(mut w, event) }
+    }
+    w.out.push("}")
+}
+
+/// Writes text as it is, line by line.
+priv fn code(mut w: Writer, language: str, text: [u8]) {
+    let shown = plain(w, text)
+    w.out.push("raw(block: true, lang: ${quote(language)}, ${quote(shown.strip_suffix("\n") ?? shown.clone())});\n")
+}
+
+/// Opens a list for the frame. Bullets make place for the boxes of tasks.
+priv fn open_list(mut w: Writer, frame: Frame, start: u64) {
+    match frame.kind {
+        .Numbers => w.out.push("enum(tight: ${frame.tight}, start: $start,\n"),
+        .Bullets => {
+            let marker = if frame.task { "marker: none, body-indent: 0pt, " } else { "" }
+            w.out.push("list(tight: ${frame.tight}, $marker\n")
+        },
+        .Quote | .Skipped => {},
+    }
+}
+
+priv fn close_item(mut w: Writer) {
+    let frame = w.frames[w.frames.len() - 1]
+    if frame.kind is .Skipped { return }
+    w.out.push(if frame.task { "})},\n" } else { "},\n" })
+}
+
+/// Closes the innermost quote or list.
+priv fn close_frame(mut w: Writer) {
+    if w.frames.is_empty() { return }
+    match w.frames[w.frames.len() - 1].kind {
+        .Quote => w.out.push("});\n"),
+        .Bullets | .Numbers => {
+            close_item(mut w)
+            w.out.push(");\n")
+        },
+        .Skipped => {},
+    }
+    w.frames.truncate(w.frames.len() - 1)
+}
+
+priv fn open_item(mut w: Writer, kind: md.ListKind, position: md.ItemPosition, task: md.TaskState) {
+    let is_task = !(task is .None)
+    let start: u64 = if kind is .Ordered { start } { start } else { 1 }
+    if position is .First { fit } {
+        let shown = if kind is .Ordered { FrameKind.Numbers } else { FrameKind.Bullets }
+        let frame = Frame {
+            kind: if w.frames.len() < MAX_DEPTH { shown } else { .Skipped },
+            tight: fit == md.Fit.Tight, task: is_task,
+        }
+        // Without this, a tight list has no space above it.
+        if !in_tight(w) { w.out.push("parbreak();\n") }
+        open_list(mut w, frame, start)
+        w.frames.push(frame)
+    } else {
+        let last = w.frames.len() - 1
+        let changed = w.frames[last].task != is_task
+        w.frames[last].task = is_task
+        // A bullet list has one marker for all its items.
+        if changed && (w.frames[last].kind is .Bullets) {
+            w.out.push(");\n")
+            let frame = w.frames[last]
+            open_list(mut w, frame, start)
+        }
+    }
+    if w.frames[w.frames.len() - 1].kind is .Skipped { return }
+    w.out.push(if is_task { "{task(${task is .Checked}, {" } else { "{" })
+}
+
+/// Whether the innermost block is an item of a tight list, whose text is not a paragraph.
+priv fn in_tight(w: Writer) -> bool {
+    let n = w.frames.len()
+    n > 0 && w.frames[n - 1].tight && !(w.frames[n - 1].kind is .Skipped)
+}
+
+priv fn block(mut w: Writer, batch: md.Batch, i: u64, mut inlines: md.Inlines) {
+    match batch.events[i] {
+        .Quote { count } => {
+            for _n in 0..count {
+                let fits = w.frames.len() < MAX_DEPTH
+                if fits { w.out.push("quote(block: true, {\n") }
+                w.frames.push(Frame { kind: if fits { .Quote } else { .Skipped } })
+            }
+        },
+        .EndQuote { count } | .EndList { count, .. } => { for _n in 0..count { close_frame(mut w) } },
+        .Item { kind, position, task } => open_item(mut w, kind, position, task),
+        .EndItem => close_item(mut w),
+        .Heading { level, text } => {
+            w.out.push("heading(level: $level, ")
+            inline(mut w, mut inlines, text.slice(batch.text), false)
+            w.out.push(");\n")
+        },
+        .Para { text, .. } => {
+            let tight = in_tight(w)
+            if !tight { w.out.push("par(") }
+            inline(mut w, mut inlines, text.slice(batch.text), false)
+            w.out.push(if tight { ";\n" } else { ");\n" })
+        },
+        .Rule => w.out.push("rule();\n"),
+        .Code { info, text } => {
+            let language = plain(w, info.slice(batch.text)).split(" ")[0].clone()
+            code(mut w, language, text.slice(batch.text))
+        },
+        .Raw { text } => code(mut w, "html", text.slice(batch.text)),
+        .Table { text, layout } => {
+            let columns = batch.columns[layout.start..layout.end]
+            table(mut w, text.slice(batch.text), columns, layout.body, mut inlines)
+        },
+    }
+}
+
+priv fn table(mut w: Writer, text: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines) {
+    w.out.push("tabular((")
+    for c in columns {
+        w.out.push(match c.align {
+            .None => "auto,",
+            .Left => "left,",
+            .Right => "right,",
+            .Center => "center,",
+        })
+    }
+    w.out.push("), table.header(")
+    for c in columns {
+        inline(mut w, mut inlines, c.cell.slice(text), true)
+        w.out.push(",")
+    }
+    w.out.push("),\n")
+    let spans: Vec<md.Span> = []
+    let at = body
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, '\n')
+        let row = text[at..end]
+        md.split_table_row(row, mut spans)
+        for i in 0..columns.len {
+            if i < spans.len() { inline(mut w, mut inlines, spans[i].slice(row), true) } else { w.out.push("{}") }
+            w.out.push(",")
+        }
+        w.out.push("\n")
+        at = end + 1
+    }
+    w.out.push(");\n")
+}
+
+priv struct Source { code: str, wanted: Vec<str> }
+
+/// Writes the whole source. Picture `i` is defined on line `i + 1`, where `bad_picture` finds it.
+priv fn write(text: str, pictures: [Picture]) -> Source {
+    let note = vein.preview.prepare(text)
+    let w = Writer {
+        out: "", wiki: note.wiki, pictures: pictures.to_vec(), wanted: [], frames: [], bold: 0, italic: 0,
+        strike: 0, link: "", images: 0, image_dest: "", image_text: "",
+    }
+    for i in 0..pictures.len {
+        let path = quote(pictures[i].path)
+        w.out.push("#let picture-$i = image(read($path, encoding: none), format: ${quote(pictures[i].format)})\n")
+    }
+    w.out.push(STYLE)
+    w.out.push("#{\n")
+    md.parse_events(note.source, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len { block(mut w, batch, i, mut inlines) }
+    }
+    w.out.push("}\n")
+    Source { code: w.out, wanted: w.wanted }
+}
+
+/// Turns a note into Typst source. An image that is not in `pictures` is shown as its description.
+pub fn to_typst(text: str, pictures: [Picture]) -> str { write(text, pictures).code }
+
+// --- Pictures ----------------------------------------------------------------------------------
+
+/// What kind of picture a file is, from how it starts: names are often wrong. `""` if none.
+priv fn format_of(start: [u8]) -> str {
+    if std.bytes.starts_with(start, b"\x89PNG\r\n\x1a\n") { return "png" }
+    if std.bytes.starts_with(start, b"\xff\xd8\xff") { return "jpg" }
+    if std.bytes.starts_with(start, b"GIF8") { return "gif" }
+    if std.bytes.starts_with(start, b"RIFF") && start.len >= 12 && std.bytes.eq(start[8..12], b"WEBP") { return "webp" }
+    ""
+}
+
+/// Whether an SVG picture shows nothing from other files. Typst would load those too, also through a
+/// symbolic link that leads outside the vault.
+priv fn stands_alone(svg: str) -> bool {
+    // With entities, the address of a file could be put together from parts.
+    if svg.contains("<!ENTITY") { return false }
+    let parts = svg.split("href")
+    for i in 1..parts.len() {
+        let value = parts[i].trim_start()
+        if !value.starts_with("=") { continue }
+        let address = value[1..].trim_start()
+        let inside = address.starts_with("\"#") || address.starts_with("'#")
+        if !inside && !address.starts_with("\"data:") && !address.starts_with("'data:") { return false }
+    }
+    true
+}
+
+/// The start of a file, enough for `format_of`.
+priv fn read_start(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.bytes.Bytes.with_capacity(12)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, 0, 12, mut start)?
+    start
+}
+
+/// Finds the picture for an image's address: relative to the note's folder, or to the vault if it
+/// starts with "/". Links are followed first, so nothing outside the vault is ever used.
+/// `root` is the vault's real path.
+priv fn find_picture(root: str, note: str, dest: str) -> Option<Picture> needs { std.sys.Fs } {
+    let folder = std.path.parent(std.path.join(root, note)) ?? root.clone()
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, dest)
+    for name in [dest.clone(), decoded] {
+        let full = if name.starts_with("/") { "$root$name" } else { std.path.join(folder, name) }
+        let found: Option<Picture> = try {
+            let real = std.sys.Fs.resolve(full)?
+            let path = real.strip_prefix(root)?
+            // A device or pipe could block, so only regular files are opened.
+            if !path.starts_with("/") || !(std.sys.Fs.stat(real)?.kind is .File) { continue }
+            let format = format_of(read_start(real)?.view_of())
+            if format.is_empty() && real.lower().ends_with(".svg") {
+                let svg = std.sys.Fs.read_regular_bounded(real, MAX_SVG)?
+                if stands_alone(svg.to_str()?) { format = "svg" }
+            }
+            if format.is_empty() { continue }
+            .Some(Picture { dest: dest.clone(), path: path, format: format })
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.NotFound { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if found is .Some { return found }
+    }
+    .None
+}
+
+// --- Running typst -----------------------------------------------------------------------------
+
+/// Runs a program that reads `source`, and waits until it is done.
+priv fn run(cmd: std.sys.Command, source: str) -> std.sys.Output needs { std.sys.Process } fails { ExportFailed } {
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        // A program that stops early says why on its error output, which is read below.
+        try { child.write_all(std.bytes.of_str(source))? } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => {},
+            std.sys.IoError { kind, path } => {
+                std.sys.PipeChild.abort(move child)
+                fail std.sys.IoError { kind: kind, path: path }
+            },
+        }
+        std.sys.PipeChild.close(move child)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail ExportFailed { reason: "typst is not installed" },
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            fail ExportFailed { reason: "typst took too long and was stopped" }
+        },
+        std.sys.IoError { kind, .. } => fail ExportFailed { reason: "typst could not be run: ${kind.message()}" },
+    }
+}
+
+/// Compiles `source` to the file `to`. Returns what typst reported, or `""` when it worked.
+priv fn compile(root: str, source: str, to: str) -> str needs { std.sys.Process } fails { ExportFailed } {
+    let cmd = std.sys.command("typst")
+    let words: Vec<str> = [
+        "compile", "--root", root.clone(), "--format", "pdf", "--diagnostic-format", "short", "-", to.clone(),
+    ]
+    for word in words { std.sys.arg(mut cmd, word) }
+    std.sys.timeout(mut cmd, LIMIT_NS)
+    let out = run(cmd, source)?
+    if out.status is .Code(0) { return "" }
+    if out.stderr.trim().is_empty() { "typst stopped without a message" } else { out.stderr }
+}
+
+/// Which of the `count` pictures typst could not read, going by the line its error is about.
+priv fn bad_picture(report: str, count: u64) -> Option<u64> {
+    let parts = report.split("<stdin>:")
+    if parts.len() < 2 { return .None }
+    let line = std.num.parse_u64(parts[1].split(":")[0]) ?? 0
+    if line >= 1 && line <= count { .Some(line - 1) } else { .None }
+}
+
+/// The message of the first error in a report, without the place, which means nothing to the user.
+priv fn explain(report: str) -> str {
+    for line in report.lines() {
+        let parts = line.split("error: ")
+        if parts.len() > 1 { return vein.history.shorten("typst failed: ${parts[1]}") }
+    }
+    vein.history.shorten("typst failed: ${report.lines()[0]}")
+}
+
+/// Writes the PDF to `scratch`. Pictures that typst cannot read are shown as their description.
+priv fn build(
+    root: str, note: str, text: str, scratch: str,
+) needs { std.sys.Fs, std.sys.Process } fails { ExportFailed } {
+    let pictures: Vec<Picture> = []
+    for dest in write(text, []).wanted {
+        if find_picture(root, note, dest) is .Some(picture) { pictures.push(picture.clone()) }
+    }
+    for _try in 0..=MAX_BAD_PICTURES {
+        let report = compile(root, to_typst(text, pictures), scratch)?
+        if report.is_empty() { return }
+        let .Some(bad) = bad_picture(report, pictures.len()) else { fail ExportFailed { reason: explain(report) } }
+        let dest = pictures[bad].dest.clone()
+        pictures.retain { p => p.dest != dest }
+    }
+    fail ExportFailed { reason: "too many pictures in this note cannot be read" }
+}
+
+/// Where a note's PDF goes: `ideas/a.md` -> `ideas/a.pdf`.
+pub fn pdf_path(note: str) -> str { "${note.strip_suffix(".md") ?? note.clone()}.pdf" }
+
+/// Exports `text`, the text of the note at `note` in the folder `vault`, to the file `to`, given as a
+/// full path. An existing file there is replaced, but only once the new PDF is finished, so ask the
+/// user before.
+pub fn to_pdf(
+    vault: str, note: str, text: str, to: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ExportFailed } {
+    try {
+        let root = std.sys.Fs.resolve(vault)?
+        // Typst writes to a private file outside the vault. `write_atomic` then puts the finished PDF
+        // in place in one step.
+        let scratch = std.fs_ops.TempFile.create("vein-pdf")?
+        defer std.fs_ops.TempFile.remove(move scratch)
+        build(root, note, text, scratch.path())?
+        std.sys.Fs.write_atomic(to, std.sys.Fs.read(scratch.path())?)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail ExportFailed { reason: "the PDF could not be written: ${kind.message()}" }
+        },
+        _ => ?,
+    }
+}

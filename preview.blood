@@ -34,7 +34,7 @@ priv struct Run { end: u64, look: Look }
 priv struct Line { text: str, runs: Vec<Run> }
 
 /// A wiki link as shown, and as written.
-priv struct Wiki { shown: str, source: str }
+pub struct Wiki { priv shown: str, priv source: str }
 
 pub struct Preview {
     priv text: str
@@ -200,13 +200,28 @@ priv fn take_links(text: str, mut wiki: Vec<Wiki>) -> str {
     out
 }
 
-/// Appends text from the parser with its wiki links put back: as written in code, else as links.
-priv fn add_parsed(mut line: Line, bytes: [u8], look: Look, literal: bool, wiki: [Wiki]) {
+/// A note as given to the Markdown parser: without front matter, and with its wiki links taken out.
+pub struct Prepared { pub source: str, pub wiki: Vec<Wiki> }
+
+pub fn prepare(text: str) -> Prepared {
+    let body = text[body_start(text)..text.len()].clone()
+    // Only our own marks may reach the parser.
+    if body.contains(LINK_OPEN) || body.contains(LINK_CLOSE) {
+        body = body.replace(LINK_OPEN, "\u{fffd}").replace(LINK_CLOSE, "\u{fffd}")
+    }
+    let wiki: Vec<Wiki> = []
+    let source = take_links(body, mut wiki)
+    Prepared { source: source, wiki: wiki }
+}
+
+/// Hands out text from the parser with its wiki links put back: as written if `literal`, else as
+/// shown, and then the second argument is true.
+pub fn put_links_back(bytes: [u8], literal: bool, wiki: [Wiki], emit: (str, bool) -> ()) {
     let text = std.text.from_utf8_lossy(bytes)
     let at: u64 = 0
     while at < text.len() {
         let open = std.text.find_sub_in(text, at, text.len(), LINK_OPEN) ?? text.len()
-        add(mut line, clean(text[at..open].clone()), look)
+        emit(text[at..open].clone(), false)
         if open == text.len() { return }
         let from = open + LINK_OPEN.len()
         let to = from
@@ -217,15 +232,19 @@ priv fn add_parsed(mut line: Line, bytes: [u8], look: Look, literal: bool, wiki:
         }
         // The note can write a mark as a character reference, so it may not be one of ours.
         if to > from && n < wiki.len && text[to..text.len()].starts_with(LINK_CLOSE) {
-            if literal {
-                add(mut line, wiki[n].source, look)
-            } else {
-                add(mut line, wiki[n].shown, Look { ink: .Link, underline: true, ..look })
-            }
+            if literal { emit(wiki[n].source, false) } else { emit(wiki[n].shown, true) }
             at = to + LINK_CLOSE.len()
         } else {
             at = from
         }
+    }
+}
+
+/// Appends text from the parser, with its wiki links shown as links unless it is `literal`.
+priv fn add_parsed(mut line: Line, bytes: [u8], look: Look, literal: bool, wiki: [Wiki]) {
+    put_links_back(bytes, literal, wiki) { text, link =>
+        let shown = if link { Look { ink: .Link, underline: true, ..look } } else { look }
+        add(mut line, clean(text.clone()), shown)
     }
 }
 
@@ -625,16 +644,10 @@ priv fn draw_table(
 // --- The whole note ----------------------------------------------------------------------------
 
 priv fn render(text: str, width: u64) -> Vec<Line> {
-    let body = text[body_start(text)..text.len()].clone()
-    // Only our own marks may reach the parser.
-    if body.contains(LINK_OPEN) || body.contains(LINK_CLOSE) {
-        body = body.replace(LINK_OPEN, "\u{fffd}").replace(LINK_CLOSE, "\u{fffd}")
-    }
-    let wiki: Vec<Wiki> = []
-    let source = take_links(body, mut wiki)
+    let note = prepare(text)
     let g = Page { rows: [], width: width, frames: [], fresh: 0, quotes: 0, gap: false, tight: false }
-    md.parse_events(source, .Gfm) { batch, mut inlines =>
-        for i in 0..batch.events.len { draw_block(mut g, batch, i, mut inlines, wiki) }
+    md.parse_events(note.source, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len { draw_block(mut g, batch, i, mut inlines, note.wiki) }
     }
     g.rows
 }
