@@ -21,7 +21,7 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 - [ ] 1.5 Open a note from the tree
 - [ ] 1.6 Edit and save, with unsaved marker
 - [ ] 1.7 New note (module done, no screen yet)
-- [ ] 1.8 Quick open (matching done, no screen yet) with fuzzy matching
+- [ ] 1.8 Quick open with fuzzy matching (matching done, no screen yet)
 - [ ] 1.9 Confirm dialogs: quit with unsaved changes, file changed on disk
 - [ ] 1.10 Wrap long lines in the editor (`tui` input only scrolls sideways)
 

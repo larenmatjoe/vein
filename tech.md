@@ -40,7 +40,8 @@ Both work. The built program also runs outside the environment, because it links
 
 `blood pkg lock` clones Blood's whole repository and gives up after 120 seconds. If that
 happens, make a small partial clone of the v0.0.28 tag holding the packages we use and every
-`package.blood`, and set `BLOOD_PKG_OFFICIAL_REPO` to its path. The lock file still records the
+`package.blood`, and put it in
+`~/.cache/vein/blood-v0.0.28`, where `./dev` picks it up. One is already there on this machine. The lock file still records the
 official address and commit.
 
 ## Phase 0 answers
