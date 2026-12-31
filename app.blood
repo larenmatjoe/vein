@@ -1,0 +1,478 @@
+/// The app: what is on screen, what each key does, and how it is drawn.
+/// Keys may touch the vault; drawing never does.
+namespace vein.app
+
+@derive(Copy, Eq)
+pub enum Msg { Noop }
+
+@derive(Copy, Eq)
+pub enum Focus { Tree, Editor }
+
+/// What the user was about to do when a question came up.
+@derive(Eq)
+pub enum Next { Stay, Quit, Open { path: str } }
+
+/// A box over the main screen that takes all keys.
+pub enum Modal {
+    None
+    /// Open a note by fuzzy name.
+    Pick
+    NewNote
+    /// The open note has unsaved changes.
+    Unsaved { next: Next }
+    /// The file changed outside Vein since it was read.
+    DiskChanged { next: Next }
+}
+
+/// A line of the note list. `path` of a folder has no trailing "/".
+pub struct TreeRow { pub path: str, pub name: str, pub depth: u64, pub folder: bool }
+
+pub struct App {
+    pub vault: vein.vault.Vault
+    pub focus: Focus
+    pub modal: Modal
+    /// The open note's path, or "" when none is open.
+    pub open: str
+    /// The open note as last read from or written to disk.
+    pub loaded: str
+    pub editor: vein.editor.Editor
+    pub status: str
+    priv closed: Set<str>
+    priv rows: Vec<TreeRow>
+    priv selected: u64
+    priv tree_top: u64
+    /// What is typed in the open box.
+    priv input: tui.TextInputState
+    priv picks: Vec<str>
+    priv picked: u64
+}
+
+const MAX_PICKS: u64 = 10
+
+pub fn App.new(move vault: vein.vault.Vault) -> App {
+    let status = if vault.notes.is_empty() { "No notes here yet. Ctrl+N makes one." } else { "" }
+    let a = App {
+        vault: vault, focus: .Tree, modal: .None, open: "", loaded: "",
+        editor: vein.editor.Editor.new(""), status: status, closed: Set.new(), rows: [], selected: 0,
+        tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
+    }
+    a.rows = tree_rows(a.vault.notes, a.closed)
+    a
+}
+
+pub fn App.is_unsaved(a: App) -> bool { !a.open.is_empty() && a.editor.text() != a.loaded }
+
+// --- The note list -----------------------------------------------------------------------------
+
+/// Folders and notes in order, leaving out what is inside closed folders. `notes` is sorted, so
+/// the notes of one folder are next to each other.
+fn tree_rows(notes: [str], closed: Set<str>) -> Vec<TreeRow> {
+    let rows: Vec<TreeRow> = []
+    let seen: Set<str> = Set.new()
+    for note in notes {
+        let parts = note.split("/")
+        let folder = ""
+        let hidden = false
+        for i in 0..parts.len() - 1 {
+            if i > 0 { folder.push("/") }
+            folder.push(parts[i])
+            if !hidden && !seen.contains(folder) {
+                seen.insert(folder.clone())
+                rows.push(TreeRow { path: folder.clone(), name: parts[i].clone(), depth: i, folder: true })
+            }
+            if closed.contains(folder) { hidden = true }
+        }
+        if hidden { continue }
+        let depth = parts.len() - 1
+        let name = parts[depth].strip_suffix(".md") ?? parts[depth].clone()
+        rows.push(TreeRow { path: note.clone(), name: name, depth: depth, folder: false })
+    }
+    rows
+}
+
+priv fn App.list_changed(mut a: App) {
+    a.rows = tree_rows(a.vault.notes, a.closed)
+    if a.selected >= a.rows.len() { a.selected = std.num.max(a.rows.len(), 1) - 1 }
+}
+
+/// Selects a note in the list, opening the folders above it.
+priv fn App.reveal(mut a: App, path: str) {
+    let folder = ""
+    for part in path.split("/") {
+        if !folder.is_empty() { folder.push("/") }
+        folder.push(part)
+        a.closed.remove(folder)
+    }
+    a.list_changed()
+    for i in 0..a.rows.len() {
+        if a.rows[i].path == path { a.selected = i }
+    }
+}
+
+priv fn App.tree_key(mut a: App, code: u32) needs { std.sys.Fs } {
+    if a.rows.is_empty() { return }
+    let last = a.rows.len() - 1
+    let row = a.rows[a.selected].clone()
+    if code == terminal.KEY_UP {
+        if a.selected > 0 { a.selected -= 1 }
+    } else if code == terminal.KEY_DOWN {
+        a.selected = std.num.min(a.selected + 1, last)
+    } else if code == terminal.KEY_HOME {
+        a.selected = 0
+    } else if code == terminal.KEY_END {
+        a.selected = last
+    } else if row.folder {
+        let is_closed = a.closed.contains(row.path)
+        let toggle = code == terminal.KEY_ENTER || code == ' '
+        if is_closed && (toggle || code == terminal.KEY_RIGHT) {
+            a.closed.remove(row.path)
+        } else if !is_closed && (toggle || code == terminal.KEY_LEFT) {
+            a.closed.insert(row.path.clone())
+        }
+        a.list_changed()
+    } else if code == terminal.KEY_ENTER {
+        let _ = a.leave(Next.Open { path: row.path })
+    }
+}
+
+// --- Opening and saving ------------------------------------------------------------------------
+
+priv fn io_reason(kind: std.sys.IoKind) -> str { kind.message() }
+
+/// Reads a note into the editor. On failure the current note stays.
+priv fn App.load(mut a: App, path: str) needs { std.sys.Fs } {
+    let text: str = try { a.vault.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            a.status = "Could not open $path: ${io_reason(kind)}"
+            return
+        }
+        std.Malformed { .. } => {
+            a.status = "$path is not UTF-8 text, so Vein will not edit it"
+            return
+        }
+    }
+    a.editor = vein.editor.Editor.new(text.clone())
+    a.loaded = text
+    a.open = path.clone()
+    a.focus = .Editor
+    a.status = ""
+    a.reveal(path)
+}
+
+/// Does `next`, asking first if there are unsaved changes.
+priv fn App.leave(mut a: App, move next: Next) -> tui.Action needs { std.sys.Fs } {
+    if next is .Open { path } && path == a.open {
+        a.focus = .Editor
+        return .Redraw
+    }
+    if a.is_unsaved() {
+        a.modal = .Unsaved { next: next }
+        return .Redraw
+    }
+    a.go(next)
+}
+
+priv fn App.go(mut a: App, move next: Next) -> tui.Action needs { std.sys.Fs } {
+    a.modal = .None
+    match move next {
+        .Stay => .Redraw
+        .Quit => .Quit
+        .Open { path } => {
+            a.load(path)
+            .Redraw
+        }
+    }
+}
+
+/// Saves the open note, then does `next` if that worked.
+priv fn App.save(mut a: App, force: bool, move next: Next) -> tui.Action needs { std.sys.Fs } {
+    a.modal = .None
+    if a.open.is_empty() {
+        a.status = "No note is open"
+        return .Redraw
+    }
+    let text = a.editor.text().to_owned()
+    let result: vein.vault.SaveResult = try { a.vault.save(a.open, text, a.loaded, force)? } catch {
+        std.sys.IoError { kind, .. } => {
+            a.status = "Not saved: ${io_reason(kind)}"
+            return .Redraw
+        }
+    }
+    match result {
+        .Saved | .Unchanged => {
+            a.status = if result is .Saved { "Saved ${a.open}" } else { "No changes to save" }
+            a.loaded = text
+            a.list_changed()
+            a.go(next)
+        }
+        .ChangedOnDisk => {
+            a.modal = .DiskChanged { next: next }
+            .Redraw
+        }
+        .IsLink => {
+            a.status = "Not saved: this note is a symbolic link"
+            .Redraw
+        }
+    }
+}
+
+// --- Boxes -------------------------------------------------------------------------------------
+
+priv fn App.show_pick(mut a: App) needs { std.sys.Fs } {
+    try { a.vault.refresh()? } catch { std.sys.IoError { kind, .. } => a.status = "Could not list notes: ${io_reason(kind)}" }
+    a.list_changed()
+    a.input.clear()
+    a.modal = .Pick
+    a.update_picks()
+}
+
+priv fn App.update_picks(mut a: App) {
+    a.picks = vein.search.match_names(a.input.text(), a.vault.notes, MAX_PICKS)
+    a.picked = 0
+}
+
+priv fn App.create(mut a: App) -> tui.Action needs { std.sys.Fs } {
+    let path: str = try {
+        let name = vein.vault.normalize_name(a.input.text())?
+        a.vault.create(name)?
+        name
+    } catch {
+        vein.vault.BadName { reason } => {
+            a.status = "Cannot use that name: $reason"
+            return .Redraw
+        }
+        std.sys.IoError { kind: .Exists, .. } => {
+            a.status = "A note with that name already exists"
+            return .Redraw
+        }
+        std.sys.IoError { kind, .. } => {
+            a.status = "Could not make the note: ${io_reason(kind)}"
+            return .Redraw
+        }
+    }
+    a.modal = .None
+    a.reveal(path)
+    a.leave(Next.Open { path: path })
+}
+
+/// Throws away the edits, so that `next` finds nothing unsaved.
+priv fn App.discard(mut a: App) {
+    a.editor = vein.editor.Editor.new(a.loaded.clone())
+}
+
+/// Reads the open note again, dropping the edits. They stay one undo away.
+priv fn App.reload(mut a: App) needs { std.sys.Fs } {
+    let text: str = try { a.vault.read(a.open)? } catch {
+        std.sys.IoError { kind, .. } => {
+            a.status = "Could not reload: ${io_reason(kind)}. Your text is still here."
+            return
+        }
+        std.Malformed { .. } => {
+            a.status = "The file is no longer UTF-8 text. Your text is still here."
+            return
+        }
+    }
+    a.editor.replace_all(text)
+    a.loaded = text
+    a.status = "Reloaded. Ctrl+Z brings your version back."
+}
+
+priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs } {
+    if code == terminal.KEY_ESCAPE {
+        a.modal = .None
+        return .Redraw
+    }
+    let shown: Modal = std.mem.replace(mut a.modal, Modal.None)
+    match move shown {
+        .None => .Redraw
+        .Unsaved { next } => {
+            if code == 's' || code == 'S' { return a.save(false, next) }
+            if code == 'd' || code == 'D' {
+                a.discard()
+                return a.go(next)
+            }
+            a.modal = .Unsaved { next: next }
+            .None
+        }
+        .DiskChanged { next } => {
+            if code == 'o' || code == 'O' { return a.save(true, next) }
+            if code == 'r' || code == 'R' {
+                a.reload()
+                return .Redraw
+            }
+            a.modal = .DiskChanged { next: next }
+            .None
+        }
+        .Pick => {
+            a.modal = .Pick
+            if code == terminal.KEY_UP {
+                if a.picked > 0 { a.picked -= 1 }
+            } else if code == terminal.KEY_DOWN {
+                if a.picked + 1 < a.picks.len() { a.picked += 1 }
+            } else if code == terminal.KEY_ENTER {
+                if a.picks.is_empty() { return .None }
+                a.modal = .None
+                let path = a.picks[a.picked].clone()
+                return a.leave(Next.Open { path: path })
+            } else if a.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Changed {
+                a.update_picks()
+            }
+            .Redraw
+        }
+        .NewNote => {
+            a.modal = .NewNote
+            if code == terminal.KEY_ENTER { return a.create() }
+            let _ = a.input.handle_key(tui.KeyEvent { code, mods, kind })
+            .Redraw
+        }
+    }
+}
+
+// --- Events ------------------------------------------------------------------------------------
+
+priv fn ctrl(ev: terminal.Event, letter: u32) -> bool {
+    tui.matches_chord(tui.chord(letter, terminal.MOD_CTRL), ev)
+}
+
+/// Handles one terminal event. `rx` holds the bytes a paste points into.
+pub fn App.event(mut a: App, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Paste { span } {
+        let from = span.off.to_u64()
+        let bytes = std.bytes.Bytes.from_vec(rx[from..from + span.len.to_u64()].to_vec())
+        return a.paste(std.bytes.Bytes.into_str_lossy(move bytes))
+    }
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    // Ctrl+C would otherwise quit at once and lose unsaved text.
+    if ctrl(ev, 'q') || ctrl(ev, 'c') {
+        a.modal = .None
+        return a.leave(Next.Quit)
+    }
+    if !(a.modal is .None) { return a.modal_key(code, mods, kind) }
+    if ctrl(ev, 's') { return a.save(false, Next.Stay) }
+    if ctrl(ev, 'p') {
+        a.show_pick()
+        return .Redraw
+    }
+    if ctrl(ev, 'n') {
+        a.input.clear()
+        a.status = ""
+        a.modal = .NewNote
+        return .Redraw
+    }
+    if a.focus is .Editor {
+        if code == terminal.KEY_ESCAPE {
+            a.focus = .Tree
+            return .Redraw
+        }
+        return if a.editor.key(code, mods) { .Redraw } else { .None }
+    }
+    if code == terminal.KEY_TAB {
+        if !a.open.is_empty() { a.focus = .Editor }
+        return .Redraw
+    }
+    a.tree_key(code)
+    .Redraw
+}
+
+priv fn App.paste(mut a: App, text: str) -> tui.Action {
+    match a.modal {
+        .Pick => {
+            a.input.paste(text)
+            a.update_picks()
+        }
+        .NewNote => { a.input.paste(text) }
+        .None => if (a.focus is .Editor) { a.editor.paste(text) },
+        _ => return .None
+    }
+    .Redraw
+}
+
+// --- Drawing -----------------------------------------------------------------------------------
+
+/// Rows used by the title and the status bar.
+const CHROME_ROWS: u16 = 2
+
+pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
+    let rows = if v.rows > CHROME_ROWS { v.rows - CHROME_ROWS } else { 1 }
+    let tree_cols = std.num.min(30, v.cols / 3)
+    let edit_cols = if v.cols > tree_cols + 2 { v.cols - tree_cols - 2 } else { 1 }
+    let quiet = v.theme.quiet.foreground
+    v.col(tui.Box.fill()) { mut v =>
+        v.row(width: .Fill, height: .fixed(1)) { mut v =>
+            v.box(width: .fixed(tree_cols + 2), height: .fixed(1)) { mut v => v.text("vein", bold: true) }
+            let mark = if a.is_unsaved() { " ●" } else { "" }
+            v.text_untrusted("${a.open}$mark", bold: a.focus is .Editor)
+        }
+        v.row(width: .Fill, height: .fixed(rows)) { mut v =>
+            v.col(width: .fixed(tree_cols), height: .Fill, clip: true) { mut v => a.draw_tree(mut v, rows) }
+            v.divider(axis: .Vertical, foreground: v.theme.border)
+            v.col(width: .Fill, height: .Fill, clip: true, padding: tui.Insets { left: 1 }) { mut v =>
+                if a.open.is_empty() {
+                    v.text("Choose a note, or press Ctrl+N for a new one.", foreground: quiet)
+                } else {
+                    let active = a.focus is .Editor && a.modal is .None
+                    a.editor.draw(mut v, edit_cols, rows, active)
+                }
+            }
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+            v.text_untrusted(a.status, width: .Fill)
+            v.text("^S save  ^P open  ^N new  ^Q quit", foreground: quiet)
+        }
+        a.draw_modal(mut v)
+    }
+}
+
+priv fn App.draw_tree(mut a: App, mut v: tui.View<Msg>, rows: u16) {
+    let height = rows.to_u64()
+    if a.selected < a.tree_top { a.tree_top = a.selected }
+    if a.selected >= a.tree_top + height { a.tree_top = a.selected + 1 - height }
+    let end = std.num.min(a.tree_top + height, a.rows.len())
+    for i in std.num.min(a.tree_top, end)..end {
+        let line = "  ".repeat(a.rows[i].depth)
+        if a.rows[i].folder {
+            line.push(if a.closed.contains(a.rows[i].path) { "▸ " } else { "▾ " })
+        } else {
+            line.push("  ")
+        }
+        line.push(a.rows[i].name)
+        let here = i == a.selected
+        v.text_untrusted(
+            line,
+            width: .Fill,
+            reverse: here && a.focus is .Tree,
+            bold: a.rows[i].path == a.open,
+            underline: here && !(a.focus is .Tree),
+        )
+    }
+}
+
+priv fn App.draw_modal(mut a: App, mut v: tui.View<Msg>) {
+    let width: tui.Sizing = .fixed(std.num.min(60, std.num.max(v.cols, 12) - 4))
+    let quiet = v.theme.quiet.foreground
+    match a.modal {
+        .None => ()
+        .Pick => tui.kit.modal(mut v, "pick", "Open a note", width: width) { mut v =>
+            v.text_untrusted("> ${a.input.text()}▏")
+            for i in 0..a.picks.len() {
+                v.text_untrusted(a.picks[i], width: .Fill, reverse: i == a.picked)
+            }
+            if a.picks.is_empty() { v.text("No note matches", foreground: quiet) }
+            v.text("Enter open   Esc cancel", foreground: quiet)
+        }
+        .NewNote => tui.kit.modal(mut v, "new", "New note", width: width) { mut v =>
+            v.text_untrusted("> ${a.input.text()}▏")
+            if !a.status.is_empty() { v.text_untrusted(a.status, foreground: v.theme.warn.foreground) }
+            v.text("Use folder/name for a folder.   Enter create   Esc cancel", foreground: quiet)
+        }
+        .Unsaved { .. } => tui.kit.modal(mut v, "unsaved", "Unsaved changes", width: width) { mut v =>
+            v.text_untrusted("${a.open} has changes that are not saved.", wrap: true, width: .Fill)
+            v.text("S save   D discard   Esc cancel", bold: true)
+        }
+        .DiskChanged { .. } => tui.kit.modal(mut v, "disk", "The file changed", width: width) { mut v =>
+            v.text_untrusted("${a.open} was changed or deleted outside Vein.", wrap: true, width: .Fill)
+            v.text("O overwrite it   R reload it   Esc cancel", bold: true)
+        }
+    }
+}

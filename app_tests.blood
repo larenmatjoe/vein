@@ -1,0 +1,217 @@
+/// Drives the app with keys against an in-memory vault and checks the screen and the files.
+namespace vein.app
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent.to_owned())? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// `/v` with `ideas/blood.md` and `readme.md`.
+fn sample() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/v/ideas/blood.md", "# Blood\n")?
+    put("/v/readme.md", "hello\n")?
+    App.new(vein.vault.Vault.open("/v")?)
+}
+
+fn press(mut a: App, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    a.event(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, [])
+}
+
+fn ctrl_key(mut a: App, code: u32) -> tui.Action needs { std.sys.Fs } { press(mut a, code, terminal.MOD_CTRL) }
+
+fn typed(mut a: App, text: str) needs { std.sys.Fs } {
+    for c: u32 in text.chars() { press(mut a, c, 0) }
+}
+
+/// Opens a note through Ctrl+P.
+fn pick(mut a: App, name: str) needs { std.sys.Fs } {
+    ctrl_key(mut a, 'p')
+    typed(mut a, name)
+    let _ = press(mut a, terminal.KEY_ENTER, 0)
+}
+
+fn screen(mut a: App) -> str {
+    let app = tui.TestApp.new<Msg>(80, 16)
+    let _ = app.draw { mut v => a.draw(mut v) }
+    app.text()
+}
+
+fn disk(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+test "the list shows folders and notes, and folders close and open" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        let all = screen(mut a)
+        assert all.contains("▾ ideas") && all.contains("blood") && all.contains("readme")
+        press(mut a, terminal.KEY_ENTER, 0)
+        let shut = screen(mut a)
+        assert shut.contains("▸ ideas") && !shut.contains("blood")
+        press(mut a, terminal.KEY_RIGHT, 0)
+        assert screen(mut a).contains("blood")
+    }
+}
+
+test "open from the list, edit and save" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        press(mut a, terminal.KEY_DOWN, 0)
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.open == "ideas/blood.md"
+        typed(mut a, "x")
+        assert screen(mut a).contains("ideas/blood.md ●")
+        assert disk("/v/ideas/blood.md")? == "# Blood\n"
+        ctrl_key(mut a, 's')
+        assert disk("/v/ideas/blood.md")? == "x# Blood\n"
+        assert !screen(mut a).contains("●")
+        assert screen(mut a).contains("Saved ideas/blood.md")
+    }
+}
+
+test "quick open finds a note by part of its name" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        pick(mut a, "rdm")
+        assert a.open == "readme.md"
+        assert a.focus is .Editor
+    }
+}
+
+test "a new note is made, opened and shown in the list" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        ctrl_key(mut a, 'n')
+        typed(mut a, "journal/today")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.open == "journal/today.md"
+        assert screen(mut a).contains("today")
+        assert disk("/v/journal/today.md")? == ""
+    }
+}
+
+test "a bad or taken name is explained and nothing is written" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        ctrl_key(mut a, 'n')
+        typed(mut a, "../out")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert screen(mut a).contains("Cannot use that name")
+        assert !std.sys.Fs.exists("/out.md")?
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        ctrl_key(mut a, 'n')
+        typed(mut a, "readme")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert screen(mut a).contains("already exists")
+        assert disk("/v/readme.md")? == "hello\n"
+    }
+}
+
+test "quitting asks about unsaved changes, by Ctrl+Q and Ctrl+C" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        pick(mut a, "readme")
+        typed(mut a, "x")
+        assert !(ctrl_key(mut a, 'q') is .Quit)
+        assert screen(mut a).contains("Unsaved changes")
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.editor.text() == "xhello\n"
+        assert !(ctrl_key(mut a, 'c') is .Quit)
+        assert press(mut a, 's', 0) is .Quit
+        assert disk("/v/readme.md")? == "xhello\n"
+    }
+}
+
+test "discarding quits without writing, and quitting with no changes does not ask" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        assert ctrl_key(mut a, 'q') is .Quit
+        pick(mut a, "readme")
+        typed(mut a, "x")
+        ctrl_key(mut a, 'q')
+        assert press(mut a, 'd', 0) is .Quit
+        assert disk("/v/readme.md")? == "hello\n"
+    }
+}
+
+test "opening another note asks first, then goes there" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        pick(mut a, "readme")
+        typed(mut a, "x")
+        pick(mut a, "blood")
+        assert a.open == "readme.md"
+        press(mut a, 's', 0)
+        assert a.open == "ideas/blood.md"
+        assert disk("/v/readme.md")? == "xhello\n"
+        assert a.editor.text() == "# Blood\n"
+    }
+}
+
+test "a file changed outside is not overwritten without asking" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        pick(mut a, "readme")
+        typed(mut a, "mine ")
+        put("/v/readme.md", "theirs\n")?
+        ctrl_key(mut a, 's')
+        assert screen(mut a).contains("The file changed")
+        assert disk("/v/readme.md")? == "theirs\n"
+        press(mut a, 'r', 0)
+        assert a.editor.text() == "theirs\n"
+        assert !a.is_unsaved()
+        ctrl_key(mut a, 'z')
+        assert a.editor.text() == "mine hello\n"
+        ctrl_key(mut a, 's')
+        assert disk("/v/readme.md")? == "mine hello\n"
+    }
+}
+
+test "overwriting goes on to what was asked for" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        pick(mut a, "readme")
+        typed(mut a, "mine ")
+        put("/v/readme.md", "theirs\n")?
+        ctrl_key(mut a, 'q')
+        assert !(press(mut a, 's', 0) is .Quit)
+        assert press(mut a, 'o', 0) is .Quit
+        assert disk("/v/readme.md")? == "mine hello\n"
+    }
+}
+
+test "a file that is not text is not opened" {
+    provide { std.sys.MemFs } {
+        put("/v/bad.md", "")?
+        std.sys.Fs.write("/v/bad.md", [0xff, 0xfe])?
+        let a = App.new(vein.vault.Vault.open("/v")?)
+        pick(mut a, "bad")
+        assert a.open == ""
+        assert screen(mut a).contains("not UTF-8")
+    }
+}
+
+test "pasting goes into the note, or into the open box" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        pick(mut a, "readme")
+        let _ = a.event(terminal.Event.Paste { span: std.bytes.Span { off: 1, len: 4 } }, std.bytes.of_str("-a\r\nb-"))
+        assert a.editor.text() == "a\nbhello\n"
+        ctrl_key(mut a, 'p')
+        let _ = a.event(terminal.Event.Paste { span: std.bytes.Span { off: 0, len: 5 } }, std.bytes.of_str("blood"))
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert screen(mut a).contains("Unsaved changes")
+    }
+}
+
+test "drawing works in very small terminals" {
+    provide { std.sys.MemFs } {
+        let a = sample()?
+        pick(mut a, "readme")
+        for size in [(1u16, 1u16), (5, 2), (12, 3), (30, 5)] {
+            let app = tui.TestApp.new<Msg>(size.0, size.1)
+            let _ = app.draw { mut v => a.draw(mut v) }
+        }
+        ctrl_key(mut a, 'p')
+        let app = tui.TestApp.new<Msg>(3, 2)
+        let _ = app.draw { mut v => a.draw(mut v) }
+    }
+}
