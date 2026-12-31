@@ -1,0 +1,329 @@
+/// Drives the search screen with keys against an in-memory vault and checks what is on screen.
+namespace vein.finder
+
+enum Msg { Noop }
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent.to_owned())? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn opened() -> Finder needs { std.sys.Fs } fails { std.sys.IoError } {
+    Finder.open(vein.vault.Vault.open("/v")?)
+}
+
+/// A search over one note, `a.md`.
+fn over(text: str) -> Finder needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/v/a.md", text)?
+    opened()?
+}
+
+fn press(mut f: Finder, code: u32) { f.key(code, 0, terminal.KEY_PRESS) }
+
+fn typed(mut f: Finder, text: str) {
+    for c: u32 in text.chars() { press(mut f, c) }
+}
+
+fn screen(mut f: Finder, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw { mut v => f.draw(mut v, cols, rows) }
+    app
+}
+
+/// The characters on screen that have a text attribute, such as bold.
+fn with_attr(app: tui.TestApp<Msg>, attr: u16) -> str {
+    let out = ""
+    for i in 0..app.rt.grid.cols * app.rt.grid.rows {
+        let cell = std.buf.get(app.rt.grid.front_a, i)
+        if (terminal.unpack_attr(cell).bits & attr) == 0 { continue }
+        let glyph = terminal.unpack_glyph(cell)
+        if glyph >= 32 && glyph < 0x110000 { out.push(std.text.from_scalar(glyph)) }
+    }
+    out
+}
+
+/// The chosen place as "path:offset", or "none".
+fn chosen(f: Finder) -> str {
+    match f.choice() {
+        .Some(p) => "${p.path}:${p.offset}",
+        .None => "none",
+    }
+}
+
+// Finding
+
+test "typing finds lines in note order, with path, line number and line" {
+    provide { std.sys.MemFs } {
+        put("/v/b.md", "first\nold Blood here\n")?
+        put("/v/a/x.md", "blood\n")?
+        let f = opened()?
+        typed(mut f, "bLOOD")
+        let app = screen(mut f, 60, 8)
+        assert app.row(2).contains("a/x.md:1") && app.row(2).contains("blood")
+        assert app.row(3).contains("b.md:2") && app.row(3).contains("old Blood here")
+        assert app.row(4) == ""
+        assert app.contains("1 of 2")
+    }
+}
+
+test "a line with several matches is one hit, at the first match" {
+    provide { std.sys.MemFs } {
+        let f = over("no\n  dog dog dog\ndog")?
+        typed(mut f, "dog")
+        assert f.hits.len() == 2
+        assert chosen(f) == "a.md:5"
+        press(mut f, terminal.KEY_DOWN)
+        assert chosen(f) == "a.md:17"
+    }
+}
+
+test "hits agree with the plain line by line search" {
+    provide { std.sys.MemFs } {
+        for text in ["", "\n", "a", "a\n", "\n\na\r\nb a\r\n\r\nA", "é a\n中a\n\n\na\n", "aa\naa", "b\nb\n"] {
+            for query in ["a", "aa", "b a", "中a", "é", " "] {
+                let f = over(text)?
+                f.paste(query)
+                let want = vein.search.find_text(query, "a.md", text, 100)
+                assert f.hits.len() == want.len()
+                for i in 0..want.len() {
+                    assert f.hits[i].line_no == want[i].line_no
+                    assert text[f.hits[i].start..f.hits[i].end] == want[i].line
+                    let at = f.hits[i].at
+                    assert std.text.eq_ignore_ascii_case(text[at..at + query.len()], query)
+                }
+            }
+        }
+    }
+}
+
+test "editing the query searches again and goes back to the first hit" {
+    provide { std.sys.MemFs } {
+        let f = over("cat\ncar\ncart\n")?
+        typed(mut f, "ca")
+        press(mut f, terminal.KEY_END)
+        assert chosen(f) == "a.md:8"
+        typed(mut f, "r")
+        assert f.hits.len() == 2
+        assert chosen(f) == "a.md:4"
+        press(mut f, terminal.KEY_LEFT)
+        press(mut f, terminal.KEY_BACKSPACE)
+        assert screen(mut f, 40, 5).row(0) == "> cr"
+        assert f.hits.is_empty()
+        press(mut f, terminal.KEY_BACKSPACE)
+        assert f.hits.len() == 2
+    }
+}
+
+test "a released key does nothing" {
+    provide { std.sys.MemFs } {
+        let f = over("a\na\n")?
+        typed(mut f, "a")
+        f.key('a', 0, terminal.KEY_RELEASE)
+        f.key(terminal.KEY_DOWN, 0, terminal.KEY_RELEASE)
+        assert chosen(f) == "a.md:0"
+    }
+}
+
+test "pasted text is searched for, without its line ends and escape codes" {
+    provide { std.sys.MemFs } {
+        let f = over("one two\n")?
+        f.paste("\u{1b}[31mONE two\r\n")
+        assert chosen(f) == "a.md:0"
+    }
+}
+
+test "exactly 200 hits are all of them, and more are cut off with a sign" {
+    provide { std.sys.MemFs } {
+        let f = over("dog\n".repeat(200))?
+        typed(mut f, "dog")
+        assert f.hits.len() == 200
+        let all = screen(mut f, 80, 6)
+        assert all.contains("1 of 200") && !all.contains("more")
+        put("/v/b.md", "dog\n")?
+        f = opened()?
+        typed(mut f, "dog")
+        assert f.hits.len() == 200
+        assert screen(mut f, 80, 6).contains("1 of the first 200. There are more")
+    }
+}
+
+// Selecting
+
+test "keys move the selection, which stays marked and on screen" {
+    provide { std.sys.MemFs } {
+        let text = ""
+        for i in 1..=30u64 { text.push("dog $i.\n") }
+        let f = over(text)?
+        typed(mut f, "dog")
+        press(mut f, terminal.KEY_UP)
+        let app = screen(mut f, 40, 7)
+        assert with_attr(app, ui.tokens.ATTR_REVERSE).contains("dog 1.")
+        assert app.row(2).starts_with("› ") && !app.row(3).starts_with("› ")
+        press(mut f, terminal.KEY_PAGE_DOWN)
+        assert f.selected == 4
+        press(mut f, terminal.KEY_DOWN)
+        press(mut f, terminal.KEY_DOWN)
+        let next = screen(mut f, 40, 7)
+        assert next.row(6).starts_with("› ") && next.row(6).ends_with("dog 7.")
+        press(mut f, terminal.KEY_END)
+        press(mut f, terminal.KEY_DOWN)
+        assert screen(mut f, 40, 7).row(6).ends_with("dog 30.")
+        press(mut f, terminal.KEY_PAGE_UP)
+        assert f.selected == 25
+        press(mut f, terminal.KEY_HOME)
+        assert screen(mut f, 40, 7).row(2).ends_with("dog 1.")
+        press(mut f, terminal.KEY_PAGE_UP)
+        assert chosen(f) == "a.md:0"
+    }
+}
+
+test "without hits there is no choice, and movement keys are harmless" {
+    provide { std.sys.MemFs } {
+        let f = Finder.empty()
+        for code in [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN, terminal.KEY_HOME, terminal.KEY_END] {
+            press(mut f, code)
+        }
+        assert chosen(f) == "none"
+        typed(mut f, "x")
+        assert chosen(f) == "none"
+        assert screen(mut f, 60, 6).contains("There are no notes to search")
+    }
+}
+
+// What is shown
+
+test "an empty query and a query without hits are explained" {
+    provide { std.sys.MemFs } {
+        let f = over("text\n")?
+        assert screen(mut f, 60, 6).contains("Type to search the text of 1 note.")
+        typed(mut f, "zebra")
+        let none = screen(mut f, 60, 6)
+        assert none.contains("No matches in 1 note") && none.contains("Try")
+    }
+}
+
+test "notes that cannot be read are skipped and counted" {
+    provide { std.sys.MemFs } {
+        put("/v/a.md", "dog\n")?
+        put("/v/gone.md", "dog\n")?
+        std.sys.Fs.write("/v/bad.md", [100u8, 111u8, 103u8, 255u8])?
+        let vault = vein.vault.Vault.open("/v")?
+        std.sys.Fs.remove("/v/gone.md")?
+        let f = Finder.open(vault)
+        assert screen(mut f, 60, 8).contains("2 notes could not be read and are left out")
+        typed(mut f, "dog")
+        assert f.hits.len() == 1
+        assert screen(mut f, 60, 8).contains("2 notes could not be read and are left out")
+        std.sys.Fs.remove("/v/bad.md")?
+        f = opened()?
+        assert !screen(mut f, 60, 8).contains("left out")
+    }
+}
+
+test "the match is highlighted, also in the selected line" {
+    provide { std.sys.MemFs } {
+        let f = over("a Dog b\na doG b\n")?
+        typed(mut f, "dog")
+        assert with_attr(screen(mut f, 40, 6), ui.tokens.ATTR_UNDERLINE) == "DogdoG"
+    }
+}
+
+test "long lines are cut so that the match stays visible" {
+    provide { std.sys.MemFs } {
+        let many = "word ".repeat(100)
+        let f = over("${many}needle ${many}\nneedle ${many}\n${many}needle\n中${"中".repeat(90)}needle${"é".repeat(90)}\n\t\t\t\t\t\t\t\t\t\t\t\t\tneedle\n")?
+        typed(mut f, "needle")
+        for cols in [16u16, 20, 21, 30, 41, 80] {
+            let app = screen(mut f, cols, 8)
+            for row in 2..7u64 { assert app.row(row).contains("needle") }
+        }
+        let app = screen(mut f, 60, 8)
+        assert app.row(2).contains("…") && app.row(2).ends_with("…")
+        assert app.row(3).contains("  needle word") && app.row(3).ends_with("…")
+        assert app.row(4).contains("…") && app.row(4).ends_with("word needle")
+    }
+}
+
+test "a cut keeps the marked part and never exceeds the width" {
+    for text in ["plain words here", "中文字中文字中文", "e\u{301}e\u{301}e\u{301}xe\u{301}", "\t\ta\t\tb", "👩‍👩‍👧 x 👩‍👩‍👧", "a\u{1b}[31mb\u{7}c"] {
+        let starts: Vec<u64> = [i for i in 0..=text.len() if text.is_char_boundary(i)]
+        for from in starts {
+            for to in starts {
+                if to < from { continue }
+                for width in 0..24u64 {
+                    let c = cut(text, 0, text.len(), from, to, width)
+                    assert c.before.str_width() + c.mark.str_width() + c.after.str_width() <= width
+                    let all = "${c.before}${c.mark}${c.after}"
+                    assert !terminal.has_term_hazard(all)
+                    // An escape code cut in two leaves harmless letters, so that text differs.
+                    if width == 23 && !text.contains("\u{1b}") { assert all == shown(text, 0, text.len()) }
+                }
+            }
+        }
+    }
+}
+
+test "a long path keeps its end and the line number" {
+    provide { std.sys.MemFs } {
+        put("/v/${"deep/".repeat(20)}note.md", "\ndog\n")?
+        let f = opened()?
+        typed(mut f, "dog")
+        let app = screen(mut f, 60, 5)
+        assert app.row(2).contains("…") && app.row(2).contains("deep/note.md:2") && app.row(2).contains("dog")
+    }
+}
+
+test "a long query shows the part around the cursor" {
+    let f = Finder.empty()
+    typed(mut f, "${"x".repeat(100)}end")
+    assert screen(mut f, 20, 4).row(0).ends_with("xend")
+    for _i in 0..103u64 { press(mut f, terminal.KEY_LEFT) }
+    assert screen(mut f, 20, 4).row(0).starts_with("> xxx")
+}
+
+test "escape codes in notes, paths and queries never reach the terminal" {
+    provide { std.sys.MemFs } {
+        let bad = "\u{1b}]0;owned\u{7}\u{1b}[6n\u{9b}6n\u{202e}\r"
+        put("/v/${bad}x.md", "${bad}dog${bad}\n[6n\u{1b}[6n\n\u{1b}]0;dog\n")?
+        let f = opened()?
+        typed(mut f, "dog")
+        // `tui` drops control characters itself. Without cleaning, the rest of the code would show.
+        let app = screen(mut f, 80, 8)
+        assert app.row(2).contains("x.md:1") && app.row(2).ends_with("  dog") && !app.contains("owned")
+        for _i in 0..3u64 { press(mut f, terminal.KEY_BACKSPACE) }
+        for query in ["dog", "[6n", "6n", "]0;", "n"] {
+            f.paste(query)
+            assert !f.hits.is_empty()
+            for cols in [8u16, 20, 80] {
+                let out = screen(mut f, cols, 8).ansi_str()
+                assert !out.contains("\u{1b}]0;owned") && !out.contains("\u{1b}]0;dog")
+                assert !out.contains("\u{1b}[6n") && !out.contains("\u{9b}") && !out.contains("\u{202e}")
+                assert !out.contains("\u{7}")
+            }
+            for _c: u32 in query.chars() { press(mut f, terminal.KEY_BACKSPACE) }
+        }
+        f.paste(bad)
+        assert !screen(mut f, 80, 8).ansi_str().contains("owned\u{7}")
+    }
+}
+
+test "every small size and any text can be drawn" {
+    provide { std.sys.MemFs } {
+        put("/v/中/é👩‍👩‍👧.md", "中文 dog 中文\n👩‍👩‍👧dog\ne\u{301}dog\u{301}\n\tdog\ndog\n")?
+        std.sys.Fs.write("/v/bad.md", [255u8])?
+        let f = opened()?
+        for query in ["", "dog", "\u{301}", "中", "zzz"] {
+            f.paste(query)
+            for cols in 1..26u16 {
+                for rows in 1..9u16 {
+                    let _ = screen(mut f, cols, rows)
+                    press(mut f, terminal.KEY_DOWN)
+                    press(mut f, terminal.KEY_PAGE_DOWN)
+                    let _ = screen(mut f, cols, rows)
+                    press(mut f, terminal.KEY_HOME)
+                }
+            }
+            for _c: u32 in query.chars() { press(mut f, terminal.KEY_BACKSPACE) }
+        }
+    }
+}
