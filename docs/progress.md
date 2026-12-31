@@ -3,6 +3,12 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2026-12-31: Tested on Debian 13
+
+In a clean container, following the README as an ordinary user and without Nix: `install.sh` worked, all
+300 tests passed (git 2.47.3, Clang 19, Typst 0.15.1), and the installed program was used from an empty
+folder. Debian has no Typst package, so the README now says where to get it.
+
 ## 2026-12-31: Files arranged in folders
 
 Source is in `src/core` and `src/screens`, documents in `docs`. No module was renamed. `install.sh`

@@ -1637,7 +1637,7 @@ priv fn App.draw_modal(mut a: App, mut v: tui.View<Msg>) {
         .NewNote => tui.kit.modal(mut v, "new", "New note", width: width) { mut v =>
             v.text_untrusted("> ${a.input.text()}▏")
             if !a.status.is_empty() { v.text_untrusted(a.status, foreground: v.theme.warn.foreground) }
-            v.text("Use folder/name for a folder.   Enter create   Esc cancel", foreground: quiet)
+            v.text("Use folder/name for a folder.  Enter create  Esc cancel", foreground: quiet)
         }
         .AskInit => tui.kit.modal(mut v, "init", "Track changes with git?", width: width) { mut v =>
             v.text_untrusted("${a.vault.root} is not in a git repository. Create one there, so every save is recorded?", wrap: true, width: .Fill)
