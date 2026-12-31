@@ -1,0 +1,435 @@
+/// Tests for `vein.export`. The last part needs the real `typst` program and fails without it.
+namespace vein.export
+
+// --- Helpers -----------------------------------------------------------------------------------
+
+/// The generated code for a note, without the style before it and the line feeds.
+priv fn body(note: str) -> str {
+    let source = to_typst(note, [])
+    assert source.starts_with(STYLE)
+    let code = source[STYLE.len()..source.len()].clone().replace("\n", "")
+    assert code.starts_with("#{") && code.ends_with("}")
+    code[2..code.len() - 1].clone()
+}
+
+/// The generated code without its string literals, read as Typst reads it: a backslash takes the next
+/// character with it, and a quote ends the literal. Fails if a literal is not closed.
+priv fn outside_literals(code: str) -> str {
+    let out = ""
+    let inside = false
+    let escaped = false
+    for c in code.chars() {
+        if !inside {
+            if c == '"' { inside = true } else { out.push_char(c) }
+        } else if escaped {
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else if c == '"' {
+            inside = false
+            out.push("_")
+        }
+    }
+    assert !inside
+    out
+}
+
+/// Whether the code only uses the names and signs this module writes, and all brackets match.
+priv fn is_tame(code: str) -> bool {
+    let known: Vec<str> = [
+        "text", "raw", "faint", "wiki", "strong", "emph", "strike", "link", "linebreak", "par", "parbreak", "heading", "level",
+        "list", "enum", "tight", "start", "marker", "none", "body-indent", "0pt", "task", "true", "false", "quote",
+        "block", "lang", "rule", "tabular", "table", "header", "left", "right", "center", "auto", "_",
+    ]
+    let words = outside_literals(code)
+    let open: Vec<str> = []
+    for sign in ["(", ")", "{", "}", ",", ";", ":", ".", "\n"] { words = words.replace(sign, " ") }
+    for word in words.split(" ") {
+        if word.is_empty() || known.contains(word) || (std.num.parse_u64(word) ?? 0) > 0 { continue }
+        return false
+    }
+    for c in outside_literals(code).chars() {
+        if c == '(' { open.push(")") }
+        if c == '{' { open.push("}") }
+        if c == ')' || c == '}' {
+            let last = open.pop() ?? ""
+            if last != (if c == ')' { ")" } else { "}" }) { return false }
+        }
+    }
+    open.is_empty()
+}
+
+/// Puts a text in every kind of place a note has.
+priv fn everywhere(t: str) -> str {
+    let out = "# $t\n\n$t **$t** *$t* ~~$t~~ `$t` ``$t`` [$t](http://$t) [x](<http://$t>) [[$t]] [[a|$t]] [[$t#$t]]\n"
+    out.push("![$t](a.png) ![](<$t>) ![a]($t \"$t\") <http://$t> <b title=\"$t\"> www.$t.com &lt;$t\n\n")
+    out.push("- $t\n- [ ] $t\n  1. $t\n     > $t\n\n| $t | b |\n|:--|--:|\n| $t | `$t` |\n\n")
+    out.push("```$t\n$t\n```\n\n    $t\n\n<div class=\"$t\">\n$t\n</div>\n\n<!-- $t -->\n\n$t\n---\n\n$t")
+    out
+}
+
+priv const HOSTILE: [str; 24] = [
+    "#read(\"/etc/passwd\")", "#import \"@preview/evil:1.0.0\": *", "\"); #read(\"/x\"); text(\"", "\\\"); read(\"/x\"); (\"",
+    "\\", "\\\\", "\\\\\\", "\"", "\\\"", "\"\\", "$$ x^2 $$", "@label", "<label>", "#{", "}", "})", "*/", "/*", "// x",
+    "\\u{22}); read(\"/x\")", "&quot;); read(&quot;/x&quot;); (&quot;", "&#34;); read(&#x22;/x&#92;&#34;",
+    "\u{0}\u{1}\u{1b}[31m\u{7f}\u{85}\u{9b}\"", "\u{202e}\u{2028}\u{2029}\u{fdd0}0\u{fdd1}\u{feff}\u{ff02}\u{201d}\u{1f600}\"",
+]
+
+/// Why something failed, or `""` when it did not.
+priv fn failure<T>(result: Result<T, ExportFailed>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => e.reason.clone(),
+    }
+}
+
+// --- Text can never be code --------------------------------------------------------------------
+
+test "a string literal holds any text" {
+    assert quote("a") == "\"a\""
+    assert quote("\"") == "\"\\\"\""
+    assert quote("\\") == "\"\\\\\""
+    assert quote("\\\"") == "\"\\\\\\\"\""
+    assert quote("a\nb\tc") == "\"a\\nb\\tc\""
+    assert quote("\u{0}\u{8}\r\u{1b}\u{7f}\u{9b}x") == "\"x\""
+    assert quote("#$$@<é日\u{1f600}>") == "\"#$$@<é日\u{1f600}>\""
+}
+
+test "hostile text stays inside string literals wherever it is" {
+    for t in HOSTILE {
+        assert is_tame(body(everywhere(t)))
+        assert is_tame(body(t))
+        for u in HOSTILE { assert is_tame(body("$t$u\n$u $t")) }
+    }
+}
+
+test "random mixtures of signs stay inside string literals" (seed: u64, mut t: std.Tape) {
+    let signs: [str; 28] = [
+        "\"", "\\", "#", "$$", "@", "<", ">", "`", "```", "*", "_", "~~", "[", "]", "[[", "]]", "(", ")", "![", "|", "\n",
+        "\n\n", "- ", "> ", "&quot;", "&#92;", "x", "\u{fdd0}0\u{fdd1}",
+    ]
+    let note = ""
+    for _i in 0..200 { note.push(signs[t.pick(28)]) }
+    assert is_tame(body(note))
+}
+
+test "the check for hostile text would notice an escape" {
+    assert !is_tame("text(\"\"); read(\"/x\");")
+    assert !is_tame("text(\"a\")}")
+    assert !is_tame("#text(\"a\")")
+}
+
+// --- Markdown ----------------------------------------------------------------------------------
+
+test "headings and paragraphs keep single line breaks" {
+    assert body("# One\n\na\nb\n\nc") == r#"heading(level: 1, {text("One");});par({text("a");linebreak();text("b");});par({text("c");});"#
+}
+
+test "emphasis, code and strikethrough" {
+    assert body("a **b** *c* ~~d~~ `e*`") == r#"par({text("a ");strong(text("b"));text(" ");emph(text("c"));text(" ");strike(text("d"));text(" ");raw("e*");});"#
+    assert body("a\tb") == r#"par({text("a    b");});"#
+    assert body("***a***") == r#"par({strong(emph(text("a")));});"#
+}
+
+test "code blocks keep their language, spaces and marks" {
+    assert body("```rust,x\n  **a**\n\nb\n```") == r#"raw(block: true, lang: "rust,x", "  **a**\n\nb");"#
+}
+
+test "lists, numbers and tasks" {
+    assert body("- a\n  - b\n- c") == r#"parbreak();list(tight: true, {{text("a");};list(tight: true, {{text("b");};},);},{{text("c");};},);"#
+    assert body("3. a\n4. b") == r#"parbreak();enum(tight: true, start: 3,{{text("a");};},{{text("b");};},);"#
+    assert body("- a\n\n- b") == r#"parbreak();list(tight: false, {par({text("a");});},{par({text("b");});},);"#
+    let tasks = body("- [ ] a\n- [x] b\n- c")
+    assert tasks.starts_with("parbreak();list(tight: true, marker: none, body-indent: 0pt, {task(false, {{text(\"a\");};})},{task(true, {")
+    assert tasks.contains(");list(tight: true, {{text(\"c\");")
+}
+
+test "quotes and rules" {
+    assert body("> a\n\n---") == r#"quote(block: true, {par({text("a");});});rule();"#
+}
+
+test "tables have their alignment and no missing cells" {
+    assert body("| a | b |\n|:-:|--:|\n| 1 |") == r#"tabular((center,right,), table.header({text("a");},{text("b");},),{text("1");},{},);"#
+}
+
+test "only web and mail addresses can be clicked" {
+    assert body("[a](https://example.com)") == r#"par({link("https://example.com",text("a"));});"#
+    assert body("me@example.com") == r#"par({link("mailto:me@example.com",text("me@example.com"));});"#
+    assert body("www.example.com") == r#"par({link("http://www.example.com",text("www.example.com"));});"#
+    for dest in ["javascript:x", "file:///etc/passwd", "other.md", "/x", "https://${"a".repeat(3000)}"] {
+        assert body("[a]($dest)") == r#"par({text("a");});"#
+    }
+}
+
+test "wiki links show their text, and stay as written in code" {
+    assert body("[[a|b]] `[[c]]`") == r#"par({wiki("b");text(" ");raw("[[c]]");});"#
+    assert body("[x](https://example.com/[[a]])").contains("https://example.com/[[a]]")
+}
+
+test "raw HTML is shown as text and front matter is left out" {
+    assert body("a <b>") == r#"par({text("a ");faint("<b>");});"#
+    assert body("<div>\nx\n</div>") == r#"raw(block: true, lang: "html", "<div>\nx\n</div>");"#
+    assert body("---\ntitle: x\n---\na") == r#"par({text("a");});"#
+}
+
+test "images without a picture show their description" {
+    assert body("![a *b*](x.png)") == r#"par({faint("[image: a b]");});"#
+    assert body("![](x.png)") == r#"par({faint("[image: x.png]");});"#
+    assert write("![a](x.png) ![b](x.png) ![c](https://example.com/y.png)", []).wanted == ["x.png", "https://example.com/y.png"]
+    let source = to_typst("![a](x.png)", [Picture { dest: "x.png", path: "/p/x\".png", format: "png" }])
+    assert source.starts_with("#let picture-0 = image(read(\"/p/x\\\".png\", encoding: none), format: \"png\")\n")
+    assert source.ends_with("par({box(picture-0);});\n}\n")
+}
+
+// --- Small parts -------------------------------------------------------------------------------
+
+test "the PDF is named after the note" {
+    assert pdf_path("ideas/a.md") == "ideas/a.pdf"
+    assert pdf_path("a.md.md") == "a.md.pdf"
+    assert pdf_path("a") == "a.pdf"
+}
+
+test "an SVG picture must not use other files" {
+    assert stands_alone("<svg><use xlink:href=\"#a\"/><image href = 'data:image/png;base64,AA'/></svg>")
+    assert !stands_alone("<svg><image xlink:href=\"link.png\"/></svg>")
+    assert !stands_alone("<svg><image href\n=\n'&#108;ink.png'/></svg>")
+    assert !stands_alone("<!DOCTYPE svg [<!ENTITY a 'x'>]><svg/>")
+}
+
+test "reports from typst become one short line, and name the picture" {
+    let report = "v/<stdin>:2:9: error: failed to decode image (x\n)\n"
+    assert bad_picture(report, 2) == .Some(1)
+    assert bad_picture(report, 1) == .None
+    assert bad_picture("error: no", 1) == .None
+    assert explain(report) == "typst failed: failed to decode image (x"
+    assert explain("odd\u{1b}[31m") == "typst failed: ${std.text.escape_term_hazards("odd\u{1b}[31m")}"
+}
+
+test "a missing or stuck program is reported" {
+    provide { std.sys.SystemProcess } {
+        assert failure(try run(std.sys.command("no-such-program-here"), "x")) == "typst is not installed"
+        let slow = std.sys.command("sleep")
+        std.sys.arg(mut slow, "20")
+        std.sys.timeout(mut slow, 200_000_000)
+        assert failure(try run(slow, "x".repeat(1_000_000))) == "typst took too long and was stopped"
+        assert failure(try run(slow, "x")) == "typst took too long and was stopped"
+        assert !(run(std.sys.command("false"), "x".repeat(1_000_000))?.status is .Code(0))
+    }
+}
+
+// --- With the real program ---------------------------------------------------------------------
+
+/// A 2 x 2 PNG picture.
+priv const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGNQaHAAIgYIBQAYDgOB5/Xb2wAAAABJRU5ErkJggg=="
+
+priv const SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><rect width=\"40\" height=\"20\"/></svg>"
+
+/// Every feature at once.
+priv const FULL: str = r#"---
+title: hidden
+---
+# Garden plan
+
+Some **bold**, *italic*, ***both***, ~~gone~~ and `code()` text.
+The second line stays a line. See [the site](https://example.com/a?b=c) and [[ideas/pond|the pond]].
+
+## Tasks
+
+- [ ] buy seeds, which is a rather long task that has to go on over more than one line of the page to show how it wraps
+- [x] dig **deep**
+  - [ ] nested task
+  - [x] nested and done
+
+Heading two
+---
+
+- one
+  - two
+    - three
+- four
+
+1. first
+2. second
+   > quoted in a list
+
+- loose item
+
+- another, with code:
+
+  ```rust
+  fn main() { let x = "a"; }
+  ```
+
+> A quote with *style*
+> on two lines.
+>
+> > And one inside.
+
+| Plant | Count | Note |
+|:------|------:|:----:|
+| Tomato | 12 | **red** and `ripe` |
+| Bean \| pea | 3 | |
+| Sunflower | 1 | ![dot](pics/dot.png) |
+
+---
+
+![a picture](pics/dot.png) ![drawing](/pics/drawing.svg) ![not there](gone.png) ![](https://example.com/x.png)
+
+```python
+def long():
+    return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+```
+
+https://example.com/averyveryveryveryveryveryveryveryveryveryveryveryveryveryveryveryveryveryveryverylongaddress
+
+| a | b | c | d | e | f | g | h | i | j | k | l |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Internationalization | Internationalization | three | four | five | six | seven | eight | nine | ten | eleven | twelve |
+
+<div class="x">raw</div>
+
+Größe, 日本語, Ελλάδα, Привет, עברית, العربية, 👍
+"#
+
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+/// Makes a folder with a vault, a place outside it, and one for temporary files.
+priv fn fill(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("$root/tmp")?
+    let png = std.enc.base64_decode_vec(PNG, .Standard)?
+    write_file("$root/vault/ideas/pics/dot.png", png)?
+    write_file("$root/vault/pics/drawing.svg", SVG)?
+    write_file("$root/vault/a b.PNG", png)?
+    write_file("$root/vault/fake.png", "not a picture")?
+    write_file("$root/vault/cut.png", png[0..40])?
+    write_file("$root/vault/bad.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect></svg>")?
+    write_file("$root/vault/linked.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"escape.png\"/></svg>")?
+    write_file("$root/outside/secret.png", png)?
+    std.sys.Fs.symlink("$root/outside/secret.png", "$root/vault/escape.png")?
+    std.sys.Fs.symlink("$root/outside", "$root/vault/folder")?
+    std.sys.Fs.symlink("ideas/pics/dot.png", "$root/vault/inside.png")?
+}
+
+/// Exports a note to `vault/out.pdf`, and checks that a PDF and nothing else was left behind.
+priv fn export_ok(
+    root: str, text: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ExportFailed, std.sys.IoError } {
+    let to = "$root/vault/out.pdf"
+    let before = std.sys.Fs.list("$root/vault")?.len()
+    to_pdf("$root/vault", "ideas/a.md", text, to)?
+    assert std.bytes.starts_with(std.sys.Fs.read(to)?, "%PDF")
+    assert std.sys.Fs.list("$root/vault")?.len() == before + 1
+    assert std.sys.Fs.list("$root/tmp")?.is_empty()
+    std.sys.Fs.remove(to)?
+}
+
+priv fn found_path(root: str, dest: str) -> str needs { std.sys.Fs } {
+    if find_picture(root, "ideas/a.md", dest) is .Some(p) { "${p.path} ${p.format}" } else { "" }
+}
+
+test "only real pictures inside the vault are used" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill(tmp.path())?
+        let root = std.sys.Fs.resolve("${tmp.path()}/vault")?
+        assert found_path(root, "pics/dot.png") == "/ideas/pics/dot.png png"
+        assert found_path(root, "../pics/drawing.svg") == "/pics/drawing.svg svg"
+        assert found_path(root, "/pics/drawing.svg") == "/pics/drawing.svg svg"
+        assert found_path(root, "../a%20b.PNG") == "/a b.PNG png"
+        assert found_path(root, "../inside.png") == "/ideas/pics/dot.png png"
+        for dest in [
+            "", "/", ".", "../fake.png", "../escape.png", "../folder/secret.png", "../../outside/secret.png",
+            "${tmp.path()}/outside/secret.png", "../linked.svg", "gone.png", "https://example.com/x.png",
+            "file://$root/a b.PNG", "../../../../../../../../dev/zero", "/../outside/secret.png", "a\u{0}.png",
+        ] {
+            assert found_path(root, dest) == ""
+        }
+    }
+}
+
+test "a note with everything in it becomes a PDF" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill(tmp.path())?
+        let patch = std.sys.EnvPatch.new().set("TMPDIR", "${tmp.path()}/tmp")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            export_ok(tmp.path(), FULL)?
+            export_ok(tmp.path(), "")?
+        }
+    }
+}
+
+test "hostile notes become a PDF too" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill(tmp.path())?
+        let patch = std.sys.EnvPatch.new().set("TMPDIR", "${tmp.path()}/tmp")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let note = ""
+            for t in HOSTILE { note.push("${everywhere(t)}\n\n") }
+            export_ok(tmp.path(), note)?
+            // Nested deeper than typst allows.
+            export_ok(tmp.path(), "${"> - 1. ".repeat(60)}deep\n\n${"- [ ] ".repeat(60)}\n\n${"> ".repeat(500)}x")?
+            let nested = ""
+            for i in 0..14 { nested.push("${"  ".repeat(i)}- [ ] a\n\n${"  ".repeat(i)}  > - b\n\n") }
+            export_ok(tmp.path(), "$nested${"  ".repeat(14)}| a | b |\n${"  ".repeat(14)}|---|---|\n${"  ".repeat(14)}| `a` | [a](http://a) |\n")?
+            export_ok(tmp.path(), "${"**a *b ".repeat(300)}${"c* d** ".repeat(300)}")?
+        }
+    }
+}
+
+test "broken pictures are left out" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill(tmp.path())?
+        let patch = std.sys.EnvPatch.new().set("TMPDIR", "${tmp.path()}/tmp")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            export_ok(tmp.path(), "![a](../cut.png) ![b](pics/dot.png) ![c](../bad.svg) ![d](../linked.svg)")?
+        }
+    }
+}
+
+test "a failed export changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        fill(root)?
+        let patch = std.sys.EnvPatch.new().set("TMPDIR", "$root/tmp")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let note = ""
+            for i in 0..=MAX_BAD_PICTURES {
+                std.sys.Fs.copy_file("$root/vault/cut.png", "$root/vault/ideas/$i.png")?
+                note.push("![]($i.png)\n")
+            }
+            std.sys.write_text("$root/vault/old.pdf", "old")?
+            let before = std.sys.Fs.list("$root/vault")?.len()
+            let vault = "$root/vault"
+            assert failure(try to_pdf(vault, "ideas/a.md", note, "$vault/old.pdf")) == "too many pictures in this note cannot be read"
+            assert std.sys.Fs.read_text("$vault/old.pdf")? == "old"
+            assert failure(try to_pdf(vault, "a.md", "x", "$vault/no/a.pdf")).starts_with("the PDF could not be written: ")
+            assert failure(try to_pdf(vault, "a.md", "x", "$vault/ideas")).starts_with("the PDF could not be written: ")
+            assert std.sys.Fs.list(vault)?.len() == before
+            assert std.sys.Fs.list("$root/tmp")?.is_empty()
+            // An export that works replaces the old file.
+            to_pdf(vault, "a.md", "x", "$vault/old.pdf")?
+            assert std.bytes.starts_with(std.sys.Fs.read("$vault/old.pdf")?, "%PDF")
+        }
+    }
+}
+
+test "typst says what is wrong with a source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        assert explain(compile(tmp.path(), "#nothing", "${tmp.path()}/x.pdf")?) == "typst failed: unknown variable: nothing"
+        assert !std.sys.Fs.exists("${tmp.path()}/x.pdf")?
+    }
+}
