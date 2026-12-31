@@ -306,8 +306,9 @@ priv fn step(mut f: Flow, event: md.Inline, wiki: [Wiki]) {
             put(mut f, b"]", look, true, wiki)
             f.image = f.image.saturating_sub(1)
         },
-        .Break { kind } => {
-            if (kind is .Hard) && f.image == 0 { f.lines.push(Line.empty()) } else { put(mut f, b" ", look, true, wiki) }
+        // Markdown joins lines at a single break. Notes are written line by line, so keep them.
+        .Break { .. } => {
+            if f.image == 0 { f.lines.push(Line.empty()) } else { put(mut f, b" ", look, true, wiki) }
         },
     }
 }

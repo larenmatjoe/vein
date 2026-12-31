@@ -10,7 +10,7 @@ pub enum Focus { Tree, Editor, Backlinks }
 
 /// What fills the window.
 @derive(Copy, Eq)
-pub enum Screen { Main, History, Search }
+pub enum Screen { Main, Preview, History, Search }
 
 /// Where to put the cursor in a note.
 @derive(Eq)
@@ -58,6 +58,7 @@ pub struct App {
     pub screen: Screen
     pub timeline: vein.timeline.Timeline
     pub finder: vein.finder.Finder
+    pub preview: vein.preview.Preview
     priv closed: Set<str>
     priv rows: Vec<TreeRow>
     priv selected: u64
@@ -80,7 +81,7 @@ pub fn App.new(move vault: vein.vault.Vault) -> App {
         vault: vault, focus: .Tree, modal: .None, open: "", loaded: "",
         editor: vein.editor.Editor.new(""), status: status, closed: Set.new(), rows: [], selected: 0,
         tracking: .Off { reason: "changes are not tracked" }, timeline: vein.timeline.Timeline.empty(),
-        screen: .Main, finder: vein.finder.Finder.empty(), tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
+        screen: .Main, finder: vein.finder.Finder.empty(), preview: vein.preview.Preview.empty(), tree_top: 0, input: tui.TextInputState.single_line(), picks: [], picked: 0,
         links: vein.links.LinkIndex.new(), backlinks: [], backlink: 0,
     }
     a.rows = tree_rows(a.vault.notes, a.closed)
@@ -202,6 +203,7 @@ priv fn App.load(mut a: App, path: str) needs { std.sys.Fs } {
     a.loaded = text
     a.open = path.clone()
     a.focus = .Editor
+    a.screen = .Main
     a.status = ""
     a.reveal(path)
     a.relink()
@@ -211,6 +213,7 @@ priv fn App.load(mut a: App, path: str) needs { std.sys.Fs } {
 priv fn App.leave(mut a: App, move next: Next) -> tui.Action needs { std.sys.Fs } {
     if next is .Open { path, at } && path == a.open {
         a.focus = .Editor
+        a.screen = .Main
         a.jump(at)
         return .Redraw
     }
@@ -639,6 +642,22 @@ pub fn App.event(
         a.modal = .NewNote
         return .Redraw
     }
+    if a.screen is .Preview {
+        if code == terminal.KEY_ESCAPE || ctrl(ev, 'e') {
+            a.screen = .Main
+            return .Redraw
+        }
+        return if a.preview.key(code) { .Redraw } else { .None }
+    }
+    if ctrl(ev, 'e') {
+        if a.open.is_empty() {
+            a.status = "Open a note to preview it"
+        } else {
+            a.preview.show(a.editor.text())
+            a.screen = .Preview
+        }
+        return .Redraw
+    }
     if ctrl(ev, 'b') {
         if a.backlinks.is_empty() { a.status = "No other note links here" } else { a.focus = .Backlinks }
         return .Redraw
@@ -681,7 +700,7 @@ priv fn App.paste(mut a: App, text: str) -> tui.Action {
 
 /// Rows used by the title and the status bar.
 const CHROME_ROWS: u16 = 2
-const KEYS: str = "^S save  ^P open  ^N new  ^F find  ^O link  ^G history  ^Q quit"
+const KEYS: str = "^S save ^P open ^N new ^F find ^O link ^E view ^G history ^Q quit"
 
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let rows = if v.rows > CHROME_ROWS { v.rows - CHROME_ROWS } else { 1 }
@@ -728,7 +747,11 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
                     let active = a.focus is .Editor && a.modal is .None
                     let below = a.backlink_rows(rows)
                     v.col(width: .Fill, height: .fixed(rows - below), clip: true) { mut v =>
-                        a.editor.draw(mut v, edit_cols, rows - below, active)
+                        if a.screen is .Preview {
+                            a.preview.draw(mut v, edit_cols, rows - below)
+                        } else {
+                            a.editor.draw(mut v, edit_cols, rows - below, active)
+                        }
                     }
                     if below > 0 { a.draw_backlinks(mut v, below) }
                 }

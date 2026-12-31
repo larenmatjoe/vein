@@ -326,3 +326,26 @@ test "search opens the note at the match, and asks about unsaved changes first" 
         assert a.open == "blood.md" && a.screen is .Main
     }
 }
+
+test "the preview shows unsaved text, keeps line breaks, and cannot be typed into" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = linked()?
+        ctrl_key(mut a, 'e')
+        assert a.screen is .Main
+        pick(mut a, "blood")
+        a.editor.replace_all("one **two**\nthree [[start|label]]\n")
+        ctrl_key(mut a, 'e')
+        let shown = screen(mut a)
+        assert shown.contains("one two") && !shown.contains("two three") && shown.contains("three label")
+        typed(mut a, "x")
+        assert a.editor.text() == "one **two**\nthree [[start|label]]\n"
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert screen(mut a).contains("**two**")
+        // Saving works from the preview, and opening a note goes back to the editor.
+        ctrl_key(mut a, 'e')
+        ctrl_key(mut a, 's')
+        assert disk("/v/blood.md")?.starts_with("one **two**")
+        pick(mut a, "home")
+        assert a.screen is .Main && a.open == "home/todo.md"
+    }
+}
