@@ -127,9 +127,9 @@ make within about 2 seconds, and never replaces text you have not saved.
 For Linux on x86-64 with glibc 2.36 or newer, such as Debian 13, Ubuntu 24.04 or Fedora 45:
 
 ```sh
-curl -LO https://github.com/larenmatjoe/vein/releases/download/v0.1.0/vein-0.1.0-linux-x86_64.tar.gz
-tar xzf vein-0.1.0-linux-x86_64.tar.gz
-install -Dm755 vein-0.1.0-linux-x86_64/vein ~/.local/bin/vein
+curl -LO https://github.com/larenmatjoe/vein/releases/download/v0.2.0/vein-0.2.0-linux-x86_64.tar.gz
+tar xzf vein-0.2.0-linux-x86_64.tar.gz
+install -Dm755 vein-0.2.0-linux-x86_64/vein ~/.local/bin/vein
 ```
 
 `~/.local/bin` must be in your `PATH`. Install git to record versions, and [Typst](https://typst.app) to

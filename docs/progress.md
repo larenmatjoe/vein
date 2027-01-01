@@ -3,6 +3,11 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2027-01-01: Version 0.2.0
+
+Noticing changes from other programs is the main news. The download was used in clean containers of
+Debian 13, Ubuntu 24.04 and Fedora 45, where it saved a version and showed changes made from outside.
+
 ## 2027-01-01: Changes from other programs
 
 Notes that other programs add, change or delete now show up within about 2 seconds, without a restart.
