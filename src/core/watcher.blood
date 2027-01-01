@@ -8,8 +8,8 @@ pub const CHECK_MS: u64 = 2000
 /// What happened in the folder since the last check.
 @derive(Eq, Show)
 pub enum Change {
-    /// Notes that changed, relative to the folder, sorted. When empty, only the list of notes may
-    /// have changed.
+    /// What changed, relative to the folder, sorted. A path that is not a note may be a folder that
+    /// came, went or got another name; the notes in it are not named.
     Notes { paths: Vec<str> }
     /// Some changes were missed, so everything must be read again.
     All
@@ -20,16 +20,13 @@ pub enum Change {
 /// What `events` mean for the notes in `root`, or `.None` if nothing.
 pub fn changes_in(root: str, events: [watch.Event]) -> Option<Change> {
     let inside = if root.ends_with("/") { root.clone() } else { "$root/" }
-    let any = false
     let paths: Vec<str> = []
     for e in events {
         let path: str = e.path.strip_prefix(inside) ?? continue
         if path.is_empty() || path.starts_with(".") || path.contains("/.") { continue }
-        // A path that is not a note can be a folder that came, went or got another name.
-        any = true
-        if path.ends_with(".md") && !paths.contains(path) { paths.push(path) }
+        if !paths.contains(path) { paths.push(path) }
     }
-    if !any { return .None }
+    if paths.is_empty() { return .None }
     paths.sort()
     .Some(.Notes { paths: paths })
 }
@@ -41,6 +38,8 @@ pub linear struct Watcher {
     priv watch: Option<watch.Watch>
     /// Why changes are not noticed, until `check` has told it.
     priv problem: str
+    /// Whether the folder is being watched. It is not after it was moved, deleted or unplugged.
+    priv live: bool
 }
 
 /// Starts noticing changes in `root`. If that is not possible, the first `check` says why.
@@ -52,16 +51,17 @@ pub fn Watcher.open(root: str) -> Watcher needs { std.sys.Fs } {
     config.coalesce_ms = 0
     try {
         let w = watch.Watch.open(move config)?
-        let problem = if w.attach(root) is .None {
+        let live = w.attach(root) is .Some(_)
+        let problem = if !live {
             "the folder cannot be watched"
         } else if w.watch_errors() > 0 {
             "some folders are not watched"
         } else {
             ""
         }
-        Watcher { root: root.clone(), watch: .Some(move w), problem: problem }
+        Watcher { root: root.clone(), watch: .Some(move w), problem: problem, live: live }
     } catch {
-        std.sys.IoError { kind, .. } => Watcher { root: root.clone(), watch: .None, problem: kind.message() }
+        std.sys.IoError { kind, .. } => Watcher { root: root.clone(), watch: .None, problem: kind.message(), live: false }
     }
 }
 
@@ -84,6 +84,12 @@ pub fn Watcher.check(mut w: Watcher) -> Option<Change> needs { std.os.Libc, std.
                 return .Some(.Stopped { reason: failed })
             }
             let all = inner.take_overflow(mut missed) > 0
+            if inner.count() == 0 {
+                // The folder went away, or is still away: watch it again as soon as it is back.
+                let was_live = w.live
+                w.live = inner.attach(w.root) is .Some(_)
+                all = was_live || w.live
+            }
             close_if_open(std.mem.replace(mut w.watch, Option<watch.Watch>.Some(move inner)))
             if all { .Some(.All) } else { changes_in(w.root, events) }
         }

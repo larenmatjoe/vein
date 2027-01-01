@@ -6,13 +6,15 @@ Task status lives in [tasks.md](tasks.md); each finished task gets its own commi
 ## 2027-01-01: Changes from other programs
 
 Notes that other programs add, change or delete now show up within about 2 seconds, without a restart.
-334 tests pass, and the built program was driven through a pseudo-terminal while a script changed the
+345 tests pass, and the built program was driven through a pseudo-terminal while a script changed the
 notes, also the way vim replaces files.
 
 - **No background task:** the first plan had one. `tui`'s own timer turned out to be enough, and with
   nothing to stop, `Ctrl+Q` still ends Vein in under 10 ms.
 - **Cost:** no measurable CPU time in 10 idle seconds. 500 new notes at once were listed and linked at
   the next check, and keys still answered in under 10 ms.
+- **Found in review:** the text of a deleted note could be lost if Vein was just asking about it or if
+  an empty file took its place, and a folder that went away was not watched again. Fixed, with tests.
 
 ## 2026-12-31: Tested on Debian 13 and Fedora 45
 

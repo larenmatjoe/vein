@@ -90,6 +90,7 @@ Vein checks every 2 seconds.
 - Renaming the open note elsewhere counts as deleting it and adding another.
 - These changes are not committed when they happen, but just before the next save of that note.
 - If changes cannot be noticed, the status bar says why, and everything else works.
+- If the whole folder goes away, the list and the open text stay, and watching goes on when it is back.
 - History, line dates and the all-notes screen do not change while they are open. Notes that are links
   to files outside the vault are not watched.
 

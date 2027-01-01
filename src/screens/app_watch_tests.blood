@@ -251,3 +251,119 @@ test "open task and search screens show new notes" {
         assert screen(mut a).contains("dry soil")
     }
 }
+
+test "a note deleted while Vein asks about it is not lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.remove("/v/ideas/blood.md")?
+        ctrl_key(mut a, 's')
+        assert a.modal is .DiskChanged { .. }
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.is_unsaved()
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.is_unsaved()
+        ctrl_key(mut a, 'q')
+        assert a.modal is .Unsaved { .. }
+    }
+}
+
+test "leaving the question looks at the file again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        put("/v/ideas/blood.md", "new\n")?
+        ctrl_key(mut a, 's')
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.editor.text() == "# Blood\n"
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.editor.text() == "new\n"
+    }
+}
+
+test "leaving the question keeps unsaved text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        typed(mut a, "x")
+        put("/v/ideas/blood.md", "new\n")?
+        ctrl_key(mut a, 's')
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        assert a.editor.text() == "x# Blood\n"
+        assert a.is_unsaved()
+    }
+}
+
+test "an empty file in place of a deleted note does not replace its text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.remove("/v/ideas/blood.md")?
+        a.outside(notes(["ideas/blood.md"]))
+        put("/v/ideas/blood.md", "")?
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.editor.text() == "# Blood\n"
+        assert a.is_unsaved()
+        ctrl_key(mut a, 's')
+        assert disk("/v/ideas/blood.md")? == "# Blood\n"
+    }
+}
+
+test "making a deleted open note again keeps its text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.remove("/v/ideas/blood.md")?
+        a.outside(notes(["ideas/blood.md"]))
+        ctrl_key(mut a, 'n')
+        typed(mut a, "ideas/blood")
+        press(mut a, terminal.KEY_ENTER, 0)
+        assert a.status == "The file is empty now. Ctrl+S puts this text in it."
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.editor.text() == "# Blood\n"
+        assert a.is_unsaved()
+        ctrl_key(mut a, 's')
+        assert a.modal is .None
+        assert disk("/v/ideas/blood.md")? == "# Blood\n"
+    }
+}
+
+test "links follow although Vein listed the notes itself in the meantime" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        put("/v/readme.md", "see [[blood]]\n")?
+        a.index_links()
+        pick(mut a, "blood")
+        assert linking(a) == "readme.md "
+        std.sys.Fs.remove("/v/readme.md")?
+        put("/v/plans/x.md", "see [[blood]]\n")?
+        ctrl_key(mut a, 'p')
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        a.outside(notes(["readme.md", "plans"]))
+        assert linking(a) == "plans/x.md "
+    }
+}
+
+test "a folder in place of another brings its own notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        a.index_links()
+        pick(mut a, "blood")
+        std.sys.Fs.rename("/v/ideas", "/v/old")?
+        put("/v/ideas/blood.md", "swapped\n")?
+        a.outside(notes(["ideas", "old"]))
+        assert a.editor.text() == "swapped\n"
+    }
+}
+
+test "a folder that comes back clears the message about it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        std.sys.Fs.rename("/v", "/unplugged")?
+        a.outside(.All)
+        assert a.status.starts_with("Could not list notes")
+        std.sys.Fs.rename("/unplugged", "/v")?
+        a.outside(.All)
+        assert a.status == ""
+    }
+}

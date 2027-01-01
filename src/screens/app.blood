@@ -286,6 +286,8 @@ priv fn App.leave(mut a: App, move next: Next) -> tui.Action needs { std.sys.Fs 
     if next is .Open { path, at } && path == a.open {
         a.focus = .Editor
         a.screen = .Main
+        // The note may just have been made again.
+        if a.gone { a.check_open() }
         a.jump(at)
         return .Redraw
     }
@@ -706,31 +708,41 @@ priv fn App.finder_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action 
 
 // --- Changes from other programs ---------------------------------------------------------------
 
+const NO_LIST: str = "Could not list notes: "
+
+/// Whether a note, or a folder it is in, is among `named`.
+priv fn is_named(named: Set<str>, path: str) -> bool {
+    if named.contains(path) { return true }
+    for i in 0..path.len() { if path.byte(i) == '/' && named.contains(path[0..i]) { return true } }
+    false
+}
+
 /// Takes over what other programs changed in the notes folder.
 pub fn App.outside(mut a: App, change: vein.watcher.Change) needs { std.sys.Fs } {
     if change is .Stopped { reason } {
         a.status = "Not watching for outside changes: $reason"
         return
     }
-    let before = a.vault.notes.clone()
     try { a.vault.refresh()? } catch {
         std.sys.IoError { kind, .. } => {
-            a.status = "Could not list notes: ${io_reason(kind)}"
+            a.status = "$NO_LIST${io_reason(kind)}"
             return
         }
     }
-    let old: Set<str> = Set.new()
-    for path in before { old.insert(path.clone()) }
+    if a.status.starts_with(NO_LIST) { a.status = "" }
+
+    // Compared with the notes whose links are known, not with the old list: other keys list the
+    // notes again too, and do not read them.
     let now: Set<str> = Set.new()
     for path in a.vault.notes { now.insert(path.clone()) }
-
-    for path in before { if !now.contains(path) { a.links.remove(path) } }
+    let known: Set<str> = Set.new()
+    for path in a.links.paths() {
+        if now.contains(path) { known.insert(path.clone()) } else { a.links.remove(path) }
+    }
+    let named: Set<str> = Set.new()
+    if change is .Notes { paths } { for path in paths { named.insert(path.clone()) } }
     for path in a.vault.notes {
-        let changed = match change {
-            .Notes { paths } => !old.contains(path) || paths.contains(path)
-            _ => true
-        }
-        if !changed { continue }
+        if change is .Notes { .. } && known.contains(path) && !is_named(named, path) { continue }
         a.links.update(path, a.vault.read(path) ?? "")
         if path == a.open { a.note_changed() }
     }
@@ -755,6 +767,12 @@ pub fn App.outside(mut a: App, change: vein.watcher.Change) needs { std.sys.Fs }
     }
 }
 
+/// Compares the open note with its file now, instead of when a change is noticed.
+priv fn App.check_open(mut a: App) needs { std.sys.Fs } {
+    if a.open.is_empty() { return }
+    if a.on_disk(a.open) { a.note_changed() } else { a.note_gone() }
+}
+
 /// Takes over the open note's text from disk, unless that would lose unsaved text.
 priv fn App.note_changed(mut a: App) needs { std.sys.Fs } {
     // The question about this is open already.
@@ -766,9 +784,14 @@ priv fn App.note_changed(mut a: App) needs { std.sys.Fs } {
             return
         }
     }
+    let was_gone = a.gone
     a.gone = false
     if a.editor.text() == text {
         a.loaded = text
+    } else if was_gone && text.is_empty() {
+        // The text here is the only copy. With `loaded` empty it counts as unsaved.
+        a.loaded = ""
+        a.status = "The file is empty now. Ctrl+S puts this text in it."
     } else if text == a.loaded {
         // This was Vein's own save, and the user typed on since.
         return
@@ -787,9 +810,10 @@ priv fn App.note_changed(mut a: App) needs { std.sys.Fs } {
 
 /// Keeps the text of the open note, whose file is not there any more.
 priv fn App.note_gone(mut a: App) {
-    if a.gone || a.modal is .DiskChanged { .. } { return }
+    if a.gone { return }
     a.gone = true
-    a.status = "Deleted outside Vein. Ctrl+S brings it back."
+    // The question about the file is open already.
+    if !(a.modal is .DiskChanged { .. }) { a.status = "Deleted outside Vein. Ctrl+S brings it back." }
 }
 
 // --- Links -------------------------------------------------------------------------------------
@@ -1187,7 +1211,10 @@ priv fn App.reload(mut a: App) needs { std.sys.Fs } {
 priv fn App.modal_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if code == terminal.KEY_ESCAPE && !(a.modal is .AskInit) {
         if a.modal is .AskName | .AskEmail { .. } { a.status = "No versions are recorded until git has your name and email" }
+        let asked = a.modal is .DiskChanged { .. }
         a.modal = .None
+        // Changes that came in while it asked were left alone.
+        if asked { a.check_open() }
         return .Redraw
     }
     let shown: Modal = std.mem.replace(mut a.modal, Modal.None)

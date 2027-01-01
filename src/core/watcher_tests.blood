@@ -16,8 +16,8 @@ test "hidden files and folders do not count" {
     assert changes_in("/v", hidden) is .None
 }
 
-test "another path may be a folder, so the list may have changed" {
-    assert changes_in("/v", [event("/v/x", .Create)]) == .Some(.Notes { paths: [] })
+test "another path may be a folder, and is named as well" {
+    assert changes_in("/v", [event("/v/x", .Create)]) == .Some(.Notes { paths: ["x"] })
 }
 
 test "a folder with a similar name is not ours" {
@@ -70,5 +70,58 @@ test "a folder that cannot be watched is reported once" {
         defer Watcher.close(move w)
         assert w.check() == .Some(.Stopped { reason: "the folder cannot be watched" })
         assert w.check() is .None
+    }
+}
+
+test "a folder that goes away is watched again when it is back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-watcher")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(std.sys.Fs.resolve(tmp.path())?, "v")
+        std.sys.Fs.make_dir_all(std.path.join(root, "a"))?
+        let w = Watcher.open(root)
+        defer Watcher.close(move w)
+        std.sys.Fs.rename(root, "${root}2")?
+        assert w.check() == .Some(.All)
+        assert w.check() is .None
+        std.sys.Fs.rename("${root}2", root)?
+        assert w.check() == .Some(.All)
+        put(std.path.join(root, "a/b.md"), "b")?
+        assert w.check() == .Some(.Notes { paths: ["a/b.md"] })
+    }
+}
+
+test "a folder that is deleted and made again is watched again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-watcher")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(std.sys.Fs.resolve(tmp.path())?, "v")
+        std.sys.Fs.make_dir_all(root)?
+        let w = Watcher.open(root)
+        defer Watcher.close(move w)
+        std.sys.Fs.remove_tree(root)?
+        assert w.check() == .Some(.All)
+        std.sys.Fs.make_dir_all(root)?
+        assert w.check() == .Some(.All)
+        put(std.path.join(root, "b.md"), "b")?
+        assert w.check() == .Some(.Notes { paths: ["b.md"] })
+    }
+}
+
+test "a folder swapped for another is named" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-watcher")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let root = std.path.join(base, "v")
+        std.sys.Fs.make_dir_all(std.path.join(root, "a"))?
+        std.sys.Fs.make_dir_all(std.path.join(base, "other"))?
+        put(std.path.join(base, "other/n.md"), "2")?
+        let w = Watcher.open(root)
+        defer Watcher.close(move w)
+        std.sys.Fs.rename(std.path.join(root, "a"), std.path.join(root, "old"))?
+        std.sys.Fs.rename(std.path.join(base, "other"), std.path.join(root, "a"))?
+        let got = w.check()
+        assert got is .Some(.Notes { paths }) && paths.contains("a")
     }
 }

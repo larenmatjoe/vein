@@ -344,6 +344,9 @@ pub fn LinkIndex.remove(mut ix: LinkIndex, path: str) {
     let _ = ix.notes.remove(path)
 }
 
+/// The notes it knows, in no order.
+pub fn LinkIndex.paths(ix: LinkIndex) -> Vec<str> { ix.notes.keys() }
+
 /// The lines that link to the note at `path`, sorted by note, then in text order. A line with
 /// several links to it is listed once. Empty when `path` is not in `paths`.
 pub fn LinkIndex.backlinks(ix: LinkIndex, path: str, paths: [str]) -> Vec<Backlink> {
