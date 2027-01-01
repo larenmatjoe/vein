@@ -233,3 +233,21 @@ test "without watching, the reason is shown" {
         assert a.status == "Not watching for outside changes: no luck"
     }
 }
+
+test "open task and search screens show new notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        ctrl_key(mut a, 'k')
+        put("/v/plan.md", "- [ ] water the soil\n")?
+        a.outside(notes(["plan.md"]))
+        assert a.screen is .Tasks
+        assert screen(mut a).contains("water the soil")
+        press(mut a, terminal.KEY_ESCAPE, 0)
+        ctrl_key(mut a, 'f')
+        typed(mut a, "soil")
+        put("/v/other.md", "dry soil\n")?
+        a.outside(notes(["other.md"]))
+        assert a.screen is .Search
+        assert screen(mut a).contains("dry soil")
+    }
+}

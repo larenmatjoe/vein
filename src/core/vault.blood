@@ -11,6 +11,9 @@ pub enum SaveResult { Saved, Unchanged, ChangedOnDisk, IsLink }
 /// A note name that cannot be used, with a reason to show the user.
 pub struct BadName { pub reason: str }
 
+/// How far two places in a note are from each other.
+pub fn apart(a: u64, b: u64) -> u64 { std.num.max(a, b) - std.num.min(a, b) }
+
 /// Opens `root` and lists its notes. Fails if `root` itself cannot be listed.
 pub fn Vault.open(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
     Vault { root: root.clone(), notes: list_notes(root)? }

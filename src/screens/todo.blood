@@ -194,6 +194,13 @@ pub fn Todo.empty() -> Todo {
 pub fn Todo.open(vault: vein.vault.Vault, today: i64) -> Todo needs { std.sys.Fs } {
     let t = Todo.empty()
     t.today = today
+    t.read(vault)
+    t
+}
+
+priv fn Todo.read(mut t: Todo, vault: vein.vault.Vault) needs { std.sys.Fs } {
+    t.tasks.clear()
+    t.skipped = 0
     for path in vault.notes {
         let text: str = try { vault.read(path)? } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => {
@@ -204,7 +211,26 @@ pub fn Todo.open(vault: vein.vault.Vault, today: i64) -> Todo needs { std.sys.Fs
         t.add(path, text)
     }
     t.sort()
-    t
+}
+
+/// Reads every note again. The selection stays on the same task.
+pub fn Todo.refresh(mut t: Todo, vault: vein.vault.Vault) needs { std.sys.Fs } {
+    let before = t.choice()
+    t.read(vault)
+    if before is .Some(old) {
+        // Its place in the note may have moved, and a note can have several lines with the same words.
+        let nearest = std.u64.MAX
+        for i in 0..t.listed() {
+            let task = t.tasks[i]
+            if task.path != old.path || task.item.line != old.item.line { continue }
+            let away = vein.vault.apart(task.item.offset, old.item.offset)
+            if away < nearest {
+                nearest = away
+                t.selected = i
+            }
+        }
+    }
+    t.stay_in_list()
 }
 
 /// Takes the new text of one note, as after a toggle. The selection stays on the same task. If that

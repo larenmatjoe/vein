@@ -365,3 +365,47 @@ test "the box is found whatever spaces follow it" {
     }
     assert found == 25
 }
+
+test "reading the notes again keeps the selected task and the done ones shown" {
+    provide { std.sys.MemFs } {
+        put("/v/b.md", "- [ ] one\n- [ ] two\n- [x] three\n")?
+        let t = opened()?
+        t.key('a')
+        t.key(terminal.KEY_DOWN)
+        assert chosen(t) == "b.md:two"
+        // Above it: a task in an earlier note, and a line in its own note.
+        put("/v/a.md", "- [ ] new\n")?
+        put("/v/b.md", "Title\n- [ ] one\n- [ ] two\n- [x] three\n")?
+        t.refresh(vein.vault.Vault.open("/v")?)
+        assert chosen(t) == "b.md:two"
+        let all = screen(mut t, 60, 14).text()
+        assert all.contains("new") && all.contains("three")
+        t.key(terminal.KEY_HOME)
+        assert chosen(t) == "a.md:new"
+    }
+}
+
+test "when the selected task is gone after reading again, another is selected" {
+    provide { std.sys.MemFs } {
+        put("/v/a.md", "- [ ] one\n")?
+        put("/v/b.md", "- [ ] two\n")?
+        let t = opened()?
+        t.key(terminal.KEY_END)
+        std.sys.Fs.remove("/v/b.md")?
+        t.refresh(vein.vault.Vault.open("/v")?)
+        assert chosen(t) == "a.md:one"
+        std.sys.Fs.remove("/v/a.md")?
+        t.refresh(vein.vault.Vault.open("/v")?)
+        assert chosen(t) == "none"
+    }
+}
+
+test "of tasks with the same words, the nearest stays selected" {
+    provide { std.sys.MemFs } {
+        let t = over("- [ ] same\n- [ ] same\n- [ ] same\n")?
+        t.key(terminal.KEY_DOWN)
+        put("/v/a.md", "x\n- [ ] same\n- [ ] same\n- [ ] same\n")?
+        t.refresh(vein.vault.Vault.open("/v")?)
+        assert t.selected == 1
+    }
+}

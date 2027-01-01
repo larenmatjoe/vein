@@ -327,3 +327,31 @@ test "every small size and any text can be drawn" {
         }
     }
 }
+
+test "reading the notes again keeps the query and the selected line" {
+    provide { std.sys.MemFs } {
+        put("/v/b.md", "soil one\nsoil two\n")?
+        let f = opened()?
+        typed(mut f, "soil")
+        press(mut f, terminal.KEY_DOWN)
+        assert chosen(f) == "b.md:9"
+        put("/v/a.md", "more soil\n")?
+        put("/v/b.md", "x\nsoil one\nsoil two\n")?
+        f.refresh(vein.vault.Vault.open("/v")?)
+        assert f.input.text() == "soil"
+        assert chosen(f) == "b.md:11"
+        press(mut f, terminal.KEY_HOME)
+        assert chosen(f) == "a.md:5"
+    }
+}
+
+test "when reading again finds nothing, nothing is selected" {
+    provide { std.sys.MemFs } {
+        let f = over("soil one\nsoil two\n")?
+        typed(mut f, "soil")
+        press(mut f, terminal.KEY_DOWN)
+        put("/v/a.md", "sand\n")?
+        f.refresh(vein.vault.Vault.open("/v")?)
+        assert chosen(f) == "none"
+    }
+}

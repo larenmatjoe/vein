@@ -746,6 +746,8 @@ pub fn App.outside(mut a: App, change: vein.watcher.Change) needs { std.sys.Fs }
         .None
     }
     a.find_backlinks()
+    if a.screen is .Tasks { a.todo.refresh(a.vault) }
+    if a.screen is .Search { a.finder.refresh(a.vault) }
     if place is .Some(b) {
         for i in 0..a.backlinks.len() {
             if a.backlinks[i].from == b.from && a.backlinks[i].line == b.line { a.backlink = i }

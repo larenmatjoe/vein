@@ -40,6 +40,13 @@ pub fn Finder.empty() -> Finder {
 /// Reads every note once. Notes that cannot be read or are not UTF-8 are skipped and counted.
 pub fn Finder.open(vault: vein.vault.Vault) -> Finder needs { std.sys.Fs } {
     let f = Finder.empty()
+    f.read(vault)
+    f
+}
+
+priv fn Finder.read(mut f: Finder, vault: vein.vault.Vault) needs { std.sys.Fs } {
+    f.notes.clear()
+    f.skipped = 0
     for path in vault.notes {
         let text: str = try { vault.read(path)? } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => {
@@ -49,7 +56,33 @@ pub fn Finder.open(vault: vein.vault.Vault) -> Finder needs { std.sys.Fs } {
         }
         f.notes.push(Note { path: path.clone(), text: text })
     }
-    f
+}
+
+/// Reads every note again. The query stays, and the selection stays on the same line.
+pub fn Finder.refresh(mut f: Finder, vault: vein.vault.Vault) needs { std.sys.Fs } {
+    let (path, line, at) = if f.hits.is_empty() { ("", "", 0u64) } else { f.line_of(f.hits[f.selected]) }
+    let selected = f.selected
+    let top = f.top
+    f.read(vault)
+    f.search()
+    f.selected = std.num.min(selected, f.hits.len().saturating_sub(1))
+    f.top = top
+    // Its place in the note may have moved, and a note can have the same line several times.
+    let nearest = std.u64.MAX
+    for i in 0..f.hits.len() {
+        let (p, l, here) = f.line_of(f.hits[i])
+        let away = vein.vault.apart(here, at)
+        if p == path && l == line && away < nearest {
+            nearest = away
+            f.selected = i
+        }
+    }
+}
+
+/// The note, the whole line and the place of a hit.
+priv fn Finder.line_of(f: Finder, hit: Hit) -> (str, str, u64) {
+    let note = f.notes[hit.note]
+    (note.path.clone(), note.text[hit.start..hit.end].clone(), hit.at)
 }
 
 // --- Finding -----------------------------------------------------------------------------------
