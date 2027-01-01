@@ -19,19 +19,34 @@ pub fn main() -> u8 {
         }
 
         // The mouse stays with the terminal, so text can still be selected and copied.
-        let config = tui.RunConfig { title: "vein", mouse: false }
+        let config = tui.RunConfig { title: "vein", mouse: false, tick_ms: vein.watcher.CHECK_MS }
         let rt = tui.Runtime.new<vein.app.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
         let inbox = std.sync.Channel.new<vein.app.Msg>(16)
         defer std.sync.Channel.release(inbox)
 
+        // Started before the notes are read, so that no change is missed.
+        let watcher = vein.watcher.Watcher.open(vault.root)
+        defer vein.watcher.Watcher.close(move watcher)
+        // A tick can come slightly early and must still count.
+        let pause = (vein.watcher.CHECK_MS - 100) * 1_000_000
+        let checked = std.sys.Clock.now()
+
         let app = vein.app.App.new(vault)
         app.index_links()
         app.find_git()
         let status = tui.run(
             mut rt, mut app, config, wake, inbox,
-            { mut a, mut v => a.draw(mut v) },
+            // `tui` redraws at each tick, and has no other way to say that one passed.
+            { mut a, mut v =>
+                let now = std.sys.Clock.now()
+                if now - checked >= pause {
+                    checked = now
+                    if watcher.check() is .Some(change) { a.outside(change) }
+                }
+                a.draw(mut v)
+            },
             { mut _a, move _msg => tui.Action.None },
             { mut a, ev, rx => a.event(ev, rx) },
         )

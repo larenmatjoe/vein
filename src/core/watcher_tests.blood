@@ -1,0 +1,74 @@
+namespace vein.watcher
+
+fn event(path: str, kind: watch.Kind) -> watch.Event { watch.Event { path: path.clone(), kind: kind } }
+
+test "changed notes are named once, sorted" {
+    let got = changes_in("/v", [event("/v/b.md", .Update), event("/v/a.md", .Create), event("/v/b.md", .Update)])
+    assert got == .Some(.Notes { paths: ["a.md", "b.md"] })
+}
+
+test "a deleted note is named too" {
+    assert changes_in("/v", [event("/v/x/a.md", .Delete)]) == .Some(.Notes { paths: ["x/a.md"] })
+}
+
+test "hidden files and folders do not count" {
+    let hidden = [event("/v/.git/index", .Update), event("/v/.obsidian/a.md", .Update), event("/v/x/.a.md", .Create)]
+    assert changes_in("/v", hidden) is .None
+}
+
+test "another path may be a folder, so the list may have changed" {
+    assert changes_in("/v", [event("/v/x", .Create)]) == .Some(.Notes { paths: [] })
+}
+
+test "a folder with a similar name is not ours" {
+    assert changes_in("/v", [event("/v2/a.md", .Update)]) is .None
+}
+
+test "notes at the top of the file system have relative paths too" {
+    assert changes_in("/", [event("/a.md", .Update)]) == .Some(.Notes { paths: ["a.md"] })
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "a check tells what changed since the last one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-watcher")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let w = Watcher.open(root)
+        defer Watcher.close(move w)
+        assert w.check() is .None
+        put(std.path.join(root, "b.md"), "b")?
+        put(std.path.join(root, "a.md"), "a")?
+        assert w.check() == .Some(.Notes { paths: ["a.md", "b.md"] })
+        assert w.check() is .None
+        std.sys.Fs.remove(std.path.join(root, "a.md"))?
+        assert w.check() == .Some(.Notes { paths: ["a.md"] })
+    }
+}
+
+test "new folders are watched too" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-watcher")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let w = Watcher.open(root)
+        defer Watcher.close(move w)
+        std.sys.Fs.make_dir_all(std.path.join(root, "x"))?
+        put(std.path.join(root, "x/c.md"), "c")?
+        assert w.check() is .Some(_)
+        put(std.path.join(root, "x/c.md"), "changed")?
+        assert w.check() == .Some(.Notes { paths: ["x/c.md"] })
+    }
+}
+
+test "a folder that cannot be watched is reported once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let w = Watcher.open("/nowhere/at all")
+        defer Watcher.close(move w)
+        assert w.check() == .Some(.Stopped { reason: "the folder cannot be watched" })
+        assert w.check() is .None
+    }
+}

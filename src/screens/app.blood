@@ -693,6 +693,23 @@ priv fn App.finder_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action 
     .Redraw
 }
 
+// --- Changes from other programs ---------------------------------------------------------------
+
+/// Takes over what other programs changed in the notes folder.
+pub fn App.outside(mut a: App, change: vein.watcher.Change) needs { std.sys.Fs } {
+    if change is .Stopped { reason } {
+        a.status = "Not watching for outside changes: $reason"
+        return
+    }
+    try { a.vault.refresh()? } catch {
+        std.sys.IoError { kind, .. } => {
+            a.status = "Could not list notes: ${io_reason(kind)}"
+            return
+        }
+    }
+    a.list_changed()
+}
+
 // --- Links -------------------------------------------------------------------------------------
 
 /// Reads the links of every note. Notes that cannot be read are left out.

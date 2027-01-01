@@ -1,0 +1,103 @@
+/// Notices when other programs change the notes folder. Linux collects the changes, and `check`
+/// fetches what came in since the last time.
+namespace vein.watcher
+
+/// How often to ask for changes.
+pub const CHECK_MS: u64 = 2000
+
+/// What happened in the folder since the last check.
+@derive(Eq, Show)
+pub enum Change {
+    /// Notes that changed, relative to the folder, sorted. When empty, only the list of notes may
+    /// have changed.
+    Notes { paths: Vec<str> }
+    /// Some changes were missed, so everything must be read again.
+    All
+    /// Changes are not noticed, or not all of them.
+    Stopped { reason: str }
+}
+
+/// What `events` mean for the notes in `root`, or `.None` if nothing.
+pub fn changes_in(root: str, events: [watch.Event]) -> Option<Change> {
+    let inside = if root.ends_with("/") { root.clone() } else { "$root/" }
+    let any = false
+    let paths: Vec<str> = []
+    for e in events {
+        let path: str = e.path.strip_prefix(inside) ?? continue
+        if path.is_empty() || path.starts_with(".") || path.contains("/.") { continue }
+        // A path that is not a note can be a folder that came, went or got another name.
+        any = true
+        if path.ends_with(".md") && !paths.contains(path) { paths.push(path) }
+    }
+    if !any { return .None }
+    paths.sort()
+    .Some(.Notes { paths: paths })
+}
+
+/// Asks the system for changes in one folder and those in it.
+pub linear struct Watcher {
+    priv root: str
+    /// `.None` when the system gave no watcher.
+    priv watch: Option<watch.Watch>
+    /// Why changes are not noticed, until `check` has told it.
+    priv problem: str
+}
+
+/// Starts noticing changes in `root`. If that is not possible, the first `check` says why.
+pub fn Watcher.open(root: str) -> Watcher needs { std.sys.Fs } {
+    let config = watch.Config.new()
+    config.ignore.push(".git")
+    // Checking now and then already groups changes. Waiting for more would hold them back until
+    // the next check.
+    config.coalesce_ms = 0
+    try {
+        let w = watch.Watch.open(move config)?
+        let problem = if w.attach(root) is .None {
+            "the folder cannot be watched"
+        } else if w.watch_errors() > 0 {
+            "some folders are not watched"
+        } else {
+            ""
+        }
+        Watcher { root: root.clone(), watch: .Some(move w), problem: problem }
+    } catch {
+        std.sys.IoError { kind, .. } => Watcher { root: root.clone(), watch: .None, problem: kind.message() }
+    }
+}
+
+/// What changed since the last time. Never waits.
+pub fn Watcher.check(mut w: Watcher) -> Option<Change> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    if !w.problem.is_empty() { return .Some(.Stopped { reason: std.mem.replace(mut w.problem, "") }) }
+    match move std.mem.replace(mut w.watch, Option<watch.Watch>.None) {
+        .None => .None
+        .Some(taken) => {
+            let inner = move taken
+            let events: Vec<watch.Event> = []
+            let missed: Vec<watch.Overflow> = []
+            let failed = try {
+                let _ = inner.next_batch(mut events, 0)?
+                ""
+            } catch { std.sys.IoError { kind, .. } => kind.message() }
+            if !failed.is_empty() {
+                // It would fail again each time, so this is the last check.
+                watch.Watch.close(move inner)
+                return .Some(.Stopped { reason: failed })
+            }
+            let all = inner.take_overflow(mut missed) > 0
+            close_if_open(std.mem.replace(mut w.watch, Option<watch.Watch>.Some(move inner)))
+            if all { .Some(.All) } else { changes_in(w.root, events) }
+        }
+    }
+}
+
+pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+    let Watcher { root: _, watch: inner, problem: _ } = move w
+    close_if_open(move inner)
+}
+
+priv fn close_if_open(move w: Option<watch.Watch>) needs { std.sys.Fs } {
+    match move w {
+        .Some(open) => watch.Watch.close(move open)
+        .None => ()
+    }
+}
