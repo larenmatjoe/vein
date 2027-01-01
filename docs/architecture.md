@@ -41,6 +41,7 @@ One exception to the rule above: `vein.export` is in `core` but uses the Markdow
 | `vein.finder` | The search screen | `tui`, `vault` |
 | `vein.preview` | The Markdown preview | `tui`, `md`, `links` |
 | `vein.vault` | List, read, write, create and rename notes; detect outside changes | filesystem |
+| `vein.watcher` | Tell what other programs changed in the vault | `watch` |
 | `vein.links` | Find `[[links]]` in text, resolve them, keep the backlink index | nothing (pure) |
 | `vein.search` | Fuzzy file names, full-text search | `fuzzy` |
 | `vein.history` | Commit a note, list its versions, read an old version, diff | `git`, `diff`, process |
@@ -65,6 +66,15 @@ Screen    Main | OpenNote | Search | History | Confirm
 1. A key press or finished job becomes a `Msg`.
 2. `update` changes the state and may touch the core.
 3. `draw` renders the state. It never reads files or runs git.
+
+## Changes from other programs
+
+Linux collects the changes, and `main` asks `vein.watcher` for them every 2 seconds. It does so just
+before drawing, because a redraw is all that `tui`'s timer gives us; `App.draw` itself still reads no
+files. There is no background task, so nothing has to be stopped when quitting.
+
+`App.outside` lists the vault again, which also covers renamed folders, and reads the notes that were
+named or are new. If changes were missed, it reads all of them.
 
 ## Saving a note
 

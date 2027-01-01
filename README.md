@@ -218,7 +218,9 @@ To bring back a deleted note: `Ctrl+G`, `A`, `2`, choose it, `R`.
 - PDFs are not committed.
 - Version names are git tags under `vein/`. Vein never pushes them, but `git push --tags` would.
 - Folders cannot be renamed or deleted in Vein.
-- When another program changes the links in your notes, backlinks show that after a restart.
+- When another program changes your notes, Vein shows it within about 2 seconds. Text you have not
+  saved is never replaced: Vein says so, and asks when you save.
+- If another program deletes the note you have open, its text stays. `Ctrl+S` brings the note back.
 
 ### If something goes wrong
 

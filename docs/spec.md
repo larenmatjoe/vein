@@ -75,6 +75,24 @@ still opens the vault, with tracking off and the status bar saying so.
 - Saving keeps the file's permissions.
 - A file that is not valid UTF-8 is listed but not opened for editing.
 
+### Changes from other programs
+
+Vein checks every 2 seconds.
+
+| Change | What Vein does |
+|---|---|
+| Note added, deleted or renamed | Updates the note list, links and backlinks |
+| Open note changed, nothing unsaved | Loads it again, keeping the cursor's place. `Ctrl+Z` undoes that |
+| Open note changed, unsaved text | Leaves the text alone and says so. Saving asks: overwrite, reload or cancel |
+| Open note deleted | Keeps the text as unsaved, so `Ctrl+S` brings the note back |
+| Tasks or search open | Reads the notes again, keeping the selection |
+
+- Renaming the open note elsewhere counts as deleting it and adding another.
+- These changes are not committed when they happen, but just before the next save of that note.
+- If changes cannot be noticed, the status bar says why, and everything else works.
+- History, line dates and the all-notes screen do not change while they are open. Notes that are links
+  to files outside the vault are not watched.
+
 ### Links
 - `[[name]]` matches a note by file name without `.md`, ignoring case.
 - `[[folder/name]]` matches by path. `[[name|text]]` shows `text`.

@@ -3,6 +3,17 @@
 Newest first. What was done, what was learned, and what changed because of it.
 Task status lives in [tasks.md](tasks.md); each finished task gets its own commit.
 
+## 2027-01-01: Changes from other programs
+
+Notes that other programs add, change or delete now show up within about 2 seconds, without a restart.
+334 tests pass, and the built program was driven through a pseudo-terminal while a script changed the
+notes, also the way vim replaces files.
+
+- **No background task:** the first plan had one. `tui`'s own timer turned out to be enough, and with
+  nothing to stop, `Ctrl+Q` still ends Vein in under 10 ms.
+- **Cost:** no measurable CPU time in 10 idle seconds. 500 new notes at once were listed and linked at
+  the next check, and keys still answered in under 10 ms.
+
 ## 2026-12-31: Tested on Debian 13 and Fedora 45
 
 In clean containers, following the README as an ordinary user and without Nix: `install.sh` worked, all
@@ -56,7 +67,7 @@ used in the built program on real files.
   2 ms to render a 5,000-line note.
 - **Line breaks:** the preview keeps single line breaks, as Obsidian does by default.
 - **Known gap:** links and backlinks are read at startup and on save, so changes made by other
-  programs show up after a restart.
+  programs show up after a restart. (Closed on 2027-01-01.)
 
 ## 2026-12-31: Phase 2 finished
 

@@ -12,6 +12,7 @@
 | Fuzzy matching | `fuzzy` | First-party, made for pickers |
 | Markdown preview | `md` | `md.parse_events` gives the structure, which we draw in theme colours. `md.to_ansi` has fixed colours and loses what is code |
 | PDF export | installed `typst` program | Handles all scripts and page layout. Blood's `pdf` package cannot lay out text. Note text only ever goes into Typst as string literals, so it cannot act as code |
+| Noticing outside changes | `watch` | First-party, uses Linux's own notifications. A scan on a timer would read every note each time |
 | Wiki links | our own code | None of the `md` functions we looked at mention wiki links |
 
 ### Considered and not used

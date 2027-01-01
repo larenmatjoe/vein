@@ -64,3 +64,10 @@ Work top to bottom. Tests are part of each task. `[ ]` to do, `[x]` done.
 - [x] 5.5 Named versions
 - [x] 5.6 Connect all of it to the app, with keys, help and README
 - [x] 5.7 Ask for the git name and email when they are missing, and set them
+
+## Phase 6: Changes from other programs
+
+- [x] 6.1 `watcher`: notice added, changed and deleted notes, checking every 2 seconds
+- [x] 6.2 Load the open note again, protect unsaved text, keep links up to date
+- [x] 6.3 Refresh tasks and search while they are open
+- [x] 6.4 Check it in the real program, and update the documents
