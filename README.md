@@ -8,14 +8,57 @@
 ![Linux x86-64](https://img.shields.io/badge/Linux-x86--64-7d2a36)
 ![Notes: plain Markdown](https://img.shields.io/badge/notes-plain_Markdown-7d2a36)
 
-[Features](#features) · [Installation](#installation) · [Running](#running) · [Usage](#usage) · [Development](#development)
+[Why Vein](#why-vein) · [Features](#features) · [Installation](#installation) · [Running](#running) · [Usage](#usage) · [Development](#development)
 
 <img src="docs/images/hero.gif" width="860" alt="Opening a note, linking it to another with [[, saving a version, following the link and previewing it">
 
 </div>
 
-A note-taking app in the spirit of Obsidian. Notes are plain Markdown files in a normal folder: no
-database, no lock-in. Every save is recorded in git, so you can look back, compare, restore and undelete.
+Vein is a note-taking app that runs in your terminal. You write notes, link them to each other, and find
+them again. Every time you save, Vein keeps that version, so you can always see what a note said before
+and bring it back, even after deleting it.
+
+Your notes are ordinary Markdown files in an ordinary folder. There is no account, no database and no
+lock-in: any other program can open them, and they are still yours if you stop using Vein.
+
+## Why Vein
+
+**It is useful if you** work in a terminal and want your notes there too, for example to:
+
+- keep a work log or a daily journal
+- build up notes on a subject, linked like a small wiki
+- collect to-dos inside the notes they belong to, and see them all on one screen
+- write something long without fear of losing an earlier version
+- read and edit notes on a server over SSH
+
+### How it is different
+
+**Vim and Neovim** are editors for any kind of text, above all code. They can become a notes app with
+plugins and some setup. Vein is only for notes, and links, history, tasks and search work from the first
+start. The keys are also simple: you just type, and `Ctrl+S` saves.
+
+**Obsidian** is a full desktop and mobile app with a large choice of plugins. Vein brings its central
+idea, linked Markdown notes, to the terminal, and records every save in git without a plugin.
+
+| | Vein | Vim / Neovim | Obsidian |
+|---|---|---|---|
+| Made for | Notes | Any text, mostly code | Notes |
+| Runs in | Terminal | Terminal | Desktop and mobile app |
+| `[[links]]` and backlinks | Built in | With plugins | Built in |
+| Earlier versions of a note | Every save, in git | With plugins, or git by hand | Snapshots at intervals, or git with a plugin |
+| When each line last changed | Built in | With plugins | With a plugin |
+| Tasks from all notes, by date | Built in | With plugins | With a plugin |
+| Setup before taking notes | At most two questions | Choosing and setting up plugins | None |
+| Plugins and themes | No | Very many | Very many |
+| Source code | Open (MIT) | Open | Closed |
+
+### When another tool fits better
+
+- **Vim or Neovim** if you want modal editing, code tools, or to change how everything works.
+- **Obsidian** if you want a phone app, images in your notes, a graph view or plugins.
+
+You do not have to choose: all of them can use the same folder. Vein shows changes that other programs
+make within about 2 seconds, and never replaces text you have not saved.
 
 ## Features
 
@@ -25,6 +68,7 @@ database, no lock-in. Every save is recorded in git, so you can look back, compa
 - **Search:** full text, note names and `#tags`.
 - **Preview and PDF:** read a note formatted, or export it.
 - **Daily notes:** today's note is one key away.
+- **Works beside other programs:** edit a note elsewhere, and Vein shows the change.
 
 ### Every save is a version
 
