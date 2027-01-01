@@ -383,3 +383,37 @@ test "a new repository asks for the name and email, and Esc leaves git alone" {
         assert git(tmp.path(), ["config", "--local", "--get-regexp", "^user"])? == ""
     }
 }
+
+test "text from another program is recorded before it is replaced" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), true)?
+        pick(mut a, "a")
+        put(std.path.join(tmp.path(), "a.md"), "two\n")?
+        a.outside(.Notes { paths: ["a.md"] })
+        typed(mut a, "x")
+        ctrl_key(mut a, 's')
+        assert log(tmp.path())? == "Update a.md\nCreate a.md\n"
+        assert git(tmp.path(), ["show", "HEAD~1:a.md"])? == "two\n"
+        assert git(tmp.path(), ["show", "HEAD:a.md"])? == "xtwo\n"
+    }
+}
+
+test "a tracked note deleted by another program comes back with a save" {
+    let patch = quiet_git()?
+    provide { std.sys.SystemEnv, std.sys.Env.Overlay(move patch), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tracked(tmp.path(), true)?
+        pick(mut a, "a")
+        typed(mut a, "x")
+        ctrl_key(mut a, 's')
+        std.sys.Fs.remove(std.path.join(tmp.path(), "a.md"))?
+        a.outside(.Notes { paths: ["a.md"] })
+        ctrl_key(mut a, 's')
+        assert disk(std.path.join(tmp.path(), "a.md"))? == "xone\n"
+        assert !a.is_unsaved()
+    }
+}

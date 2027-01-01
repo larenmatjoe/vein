@@ -117,6 +117,19 @@ pub fn Editor.replace_all(mut e: Editor, text: str) {
     e.caret = 0
 }
 
+/// Where the cursor at `caret` in `old` belongs in `new`: at the same text if that is still there,
+/// or else where the texts start to differ.
+pub fn kept_place(old: str, new: str, caret: u64) -> u64 {
+    let shorter = std.num.min(old.len(), new.len())
+    let start: u64 = 0
+    while start < shorter && old.byte(start) == new.byte(start) { start += 1 }
+    if caret <= start { return caret }
+    let end: u64 = 0
+    while end < shorter - start && old.byte(old.len() - 1 - end) == new.byte(new.len() - 1 - end) { end += 1 }
+    let from_end = old.len() - caret
+    if from_end <= end { new.len() - from_end } else { start }
+}
+
 priv fn type_text(mut e: Editor, text: str) {
     let at = e.caret
     replace(mut e, at, at, text)

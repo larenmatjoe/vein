@@ -162,3 +162,13 @@ test "the view follows the cursor in a long note" {
     e.key(terminal.KEY_HOME, terminal.MOD_CTRL)
     assert screen(mut e, 40, 10).contains("line 0")
 }
+
+test "the cursor keeps its place when the text around it changes" {
+    assert kept_place("one\ntwo\n", "one\ntwo\nthree\n", 5) == 5
+    assert kept_place("one\ntwo\n", "zero\none\ntwo\n", 5) == 10
+    assert kept_place("abcdef", "abXf", 4) == 2
+    assert kept_place("abc", "", 3) == 0
+    // The same letters count for the start or the end, not both.
+    assert kept_place("aa", "aaa", 2) == 2
+    assert kept_place("aaa", "aa", 3) == 2
+}

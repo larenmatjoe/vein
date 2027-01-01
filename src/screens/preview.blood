@@ -59,6 +59,13 @@ pub fn Preview.show(mut p: Preview, text: str) {
     p.stale = true
 }
 
+/// Shows a newer version of the text, from the same row.
+pub fn Preview.update(mut p: Preview, text: str) {
+    let top = p.top
+    p.show(text)
+    p.top = top
+}
+
 priv fn layout(mut p: Preview) {
     if !p.stale { return }
     p.rows = render(p.text, p.width)

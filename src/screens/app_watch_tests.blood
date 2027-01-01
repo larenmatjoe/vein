@@ -1,0 +1,235 @@
+/// What the app does when another program changes the notes.
+namespace vein.app
+
+fn notes(paths: Vec<str>) -> vein.watcher.Change { .Notes { paths: paths.clone() } }
+
+/// The notes that link to the open one.
+fn linking(a: App) -> str {
+    let out = ""
+    for b in a.backlinks { out.push("${b.from} ") }
+    out
+}
+
+fn lists(a: App, path: str) -> bool {
+    for row in a.rows { if row.path == path { return true } }
+    false
+}
+
+test "an open note with nothing unsaved is loaded again, and undo takes that back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        a.editor.go_to(4)
+        put("/v/ideas/blood.md", "new\n# Blood\n")?
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.editor.text() == "new\n# Blood\n"
+        assert a.loaded == "new\n# Blood\n"
+        assert a.editor.caret() == 8
+        assert a.status == "Reloaded: changed outside Vein"
+        ctrl_key(mut a, 'z')
+        assert a.editor.text() == "# Blood\n"
+    }
+}
+
+test "unsaved text stays, and saving asks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        typed(mut a, "x")
+        put("/v/ideas/blood.md", "other\n")?
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.editor.text() == "x# Blood\n"
+        assert a.status == "Changed on disk too"
+        ctrl_key(mut a, 's')
+        assert a.modal is .DiskChanged { .. }
+        // While it asks, nothing else answers for the user.
+        put("/v/ideas/blood.md", "x# Blood\n")?
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.modal is .DiskChanged { .. }
+        assert a.is_unsaved()
+    }
+}
+
+test "the warning about unsaved text is not repeated for other notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        typed(mut a, "x")
+        put("/v/ideas/blood.md", "other\n")?
+        a.status = ""
+        a.outside(notes(["readme.md"]))
+        assert a.status == ""
+    }
+}
+
+test "the same edit in both places counts as saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        typed(mut a, "x")
+        a.status = "before"
+        put("/v/ideas/blood.md", "x# Blood\n")?
+        a.outside(notes(["ideas/blood.md"]))
+        assert !a.is_unsaved()
+        assert a.status == "before"
+    }
+}
+
+test "Vein's own save is not a change from outside" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        typed(mut a, "x")
+        ctrl_key(mut a, 's')
+        typed(mut a, "y")
+        let status = a.status.clone()
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.editor.text() == "xy# Blood\n"
+        assert a.status == status
+    }
+}
+
+test "an open note that was deleted can be saved back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.remove("/v/ideas/blood.md")?
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.gone && a.is_unsaved()
+        assert a.editor.text() == "# Blood\n"
+        assert a.status == "Deleted outside Vein. Ctrl+S brings it back."
+        assert !lists(a, "ideas/blood.md")
+        ctrl_key(mut a, 's')
+        assert a.modal is .None
+        assert disk("/v/ideas/blood.md")? == "# Blood\n"
+        assert !a.gone && !a.is_unsaved()
+        assert lists(a, "ideas/blood.md")
+    }
+}
+
+test "saving a deleted note asks if a file is there again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.remove("/v/ideas/blood.md")?
+        a.outside(notes(["ideas/blood.md"]))
+        put("/v/ideas/blood.md", "someone else's\n")?
+        ctrl_key(mut a, 's')
+        assert a.modal is .DiskChanged { .. }
+        assert disk("/v/ideas/blood.md")? == "someone else's\n"
+    }
+}
+
+test "a note that was replaced is not deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.remove("/v/ideas/blood.md")?
+        a.outside(notes(["ideas/blood.md"]))
+        put("/v/ideas/blood.md", "replaced\n")?
+        a.outside(notes(["ideas/blood.md"]))
+        assert !a.gone && !a.is_unsaved()
+        assert a.editor.text() == "replaced\n"
+    }
+}
+
+test "the changes of a deleted note can be thrown away" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.remove("/v/ideas/blood.md")?
+        a.outside(notes(["ideas/blood.md"]))
+        ctrl_key(mut a, 'q')
+        assert a.modal is .Unsaved { .. }
+        assert press(mut a, 'd', 0) is .Quit
+    }
+}
+
+test "backlinks follow other notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        a.index_links()
+        pick(mut a, "blood")
+        put("/v/readme.md", "see [[blood]]\n")?
+        a.outside(notes(["readme.md"]))
+        assert linking(a) == "readme.md "
+        std.sys.Fs.remove("/v/readme.md")?
+        a.outside(notes(["readme.md"]))
+        assert a.backlinks.is_empty()
+        // A link in a note that was not named is found when everything is read again.
+        put("/v/new.md", "[[blood]]\n")?
+        a.outside(notes([]))
+        put("/v/new.md", "no link\n")?
+        a.outside(.All)
+        assert a.backlinks.is_empty()
+    }
+}
+
+test "a folder that got another name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        put("/v/ideas/blood.md", "see [[readme]]\n")?
+        a.index_links()
+        pick(mut a, "readme")
+        std.sys.Fs.remove("/v/ideas/blood.md")?
+        put("/v/plans/blood.md", "see [[readme]]\n")?
+        a.outside(notes([]))
+        assert lists(a, "plans/blood.md") && !lists(a, "ideas/blood.md")
+        assert linking(a) == "plans/blood.md "
+    }
+}
+
+test "the list keeps its selection when notes are added above" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        press(mut a, terminal.KEY_END, 0)
+        assert a.rows[a.selected].path == "readme.md"
+        put("/v/about.md", "")?
+        a.outside(notes(["about.md"]))
+        assert a.rows[a.selected].path == "readme.md"
+    }
+}
+
+test "when the whole folder is gone, the list and the text stay" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.rename("/v", "/unplugged")?
+        a.outside(.All)
+        assert a.status.starts_with("Could not list notes")
+        assert !a.gone
+        assert a.editor.text() == "# Blood\n"
+        assert lists(a, "readme.md")
+    }
+}
+
+test "the preview shows the new text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        ctrl_key(mut a, 'e')
+        put("/v/ideas/blood.md", "Something else\n")?
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.screen is .Preview
+        assert screen(mut a).contains("Something else")
+    }
+}
+
+test "a note that is no longer text keeps the old text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        pick(mut a, "blood")
+        std.sys.Fs.write("/v/ideas/blood.md", [0xff, 0xfe])?
+        a.outside(notes(["ideas/blood.md"]))
+        assert a.editor.text() == "# Blood\n"
+        assert a.status == "The file is no longer UTF-8 text. Your text is still here."
+    }
+}
+
+test "without watching, the reason is shown" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = sample()?
+        a.outside(.Stopped { reason: "no luck" })
+        assert a.status == "Not watching for outside changes: no luck"
+    }
+}

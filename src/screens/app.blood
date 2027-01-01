@@ -64,6 +64,8 @@ pub struct App {
     pub open: str
     /// The open note as last read from or written to disk.
     pub loaded: str
+    /// Whether the open note's file was deleted outside Vein.
+    pub gone: bool
     pub editor: vein.editor.Editor
     pub status: str
     pub tracking: Tracking
@@ -100,7 +102,7 @@ const MAX_OFFERS: u64 = 5
 pub fn App.new(move vault: vein.vault.Vault) -> App {
     let status = if vault.notes.is_empty() { "No notes here yet. Ctrl+N makes one." } else { "" }
     let a = App {
-        vault: vault, focus: .Tree, modal: .None, open: "", loaded: "",
+        vault: vault, focus: .Tree, modal: .None, open: "", loaded: "", gone: false,
         editor: vein.editor.Editor.new(""), status: status, closed: Set.new(), rows: [], selected: 0,
         tracking: .Off { reason: "changes are not tracked" }, timeline: vein.timeline.Timeline.empty(),
         line_dates: vein.linedates.LineDates.empty(), todo: vein.todo.Todo.empty(),
@@ -174,7 +176,7 @@ priv fn App.set_identity(mut a: App, name: str, email: str) needs { std.sys.Env,
     }
 }
 
-pub fn App.is_unsaved(a: App) -> bool { !a.open.is_empty() && a.editor.text() != a.loaded }
+pub fn App.is_unsaved(a: App) -> bool { !a.open.is_empty() && (a.gone || a.editor.text() != a.loaded) }
 
 // --- The note list -----------------------------------------------------------------------------
 
@@ -269,6 +271,7 @@ priv fn App.load(mut a: App, path: str) needs { std.sys.Fs } {
     }
     a.editor = vein.editor.Editor.new(text.clone())
     a.loaded = text
+    a.gone = false
     a.open = path.clone()
     a.offers.clear()
     a.focus = .Editor
@@ -306,6 +309,11 @@ priv fn App.go(mut a: App, move next: Next) -> tui.Action needs { std.sys.Fs } {
     }
 }
 
+/// Whether there is a file. If that cannot be found out, says yes, so that nothing is replaced.
+priv fn App.on_disk(a: App, path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(a.vault.full_path(path)) ?? true
+}
+
 /// Records the note as it is on disk. Returns what to show, and whether that worked.
 priv fn App.commit(a: App) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .On { tracker } = a.tracking else { return ("Saved (not tracked)", true) }
@@ -339,7 +347,9 @@ priv fn App.save(
     }
     let text = a.editor.text().to_owned()
     if text != a.loaded { a.commit_before(force) }
-    let result: vein.vault.SaveResult = try { a.vault.save(a.open, text, a.loaded, force)? } catch {
+    // A note that was deleted is simply made again, unless there is a new file with its name.
+    let remake = a.gone && !a.on_disk(a.open)
+    let result: vein.vault.SaveResult = try { a.vault.save(a.open, text, a.loaded, force || remake)? } catch {
         std.sys.IoError { kind, .. } => {
             a.status = "Not saved: ${io_reason(kind)}"
             return .Redraw
@@ -348,6 +358,7 @@ priv fn App.save(
     match result {
         .Saved | .Unchanged => {
             a.loaded = text
+            a.gone = false
             a.list_changed()
             a.relink()
             let (message, recorded) = a.commit()
@@ -701,13 +712,82 @@ pub fn App.outside(mut a: App, change: vein.watcher.Change) needs { std.sys.Fs }
         a.status = "Not watching for outside changes: $reason"
         return
     }
+    let before = a.vault.notes.clone()
     try { a.vault.refresh()? } catch {
         std.sys.IoError { kind, .. } => {
             a.status = "Could not list notes: ${io_reason(kind)}"
             return
         }
     }
+    let old: Set<str> = Set.new()
+    for path in before { old.insert(path.clone()) }
+    let now: Set<str> = Set.new()
+    for path in a.vault.notes { now.insert(path.clone()) }
+
+    for path in before { if !now.contains(path) { a.links.remove(path) } }
+    for path in a.vault.notes {
+        let changed = match change {
+            .Notes { paths } => !old.contains(path) || paths.contains(path)
+            _ => true
+        }
+        if !changed { continue }
+        a.links.update(path, a.vault.read(path) ?? "")
+        if path == a.open { a.note_changed() }
+    }
+    if !a.open.is_empty() && !now.contains(a.open) { a.note_gone() }
+
+    let selected = if a.selected < a.rows.len() { a.rows[a.selected].path.clone() } else { "" }
     a.list_changed()
+    for i in 0..a.rows.len() { if a.rows[i].path == selected { a.selected = i } }
+
+    let place: Option<vein.links.Backlink> = if a.backlink < a.backlinks.len() {
+        .Some(a.backlinks[a.backlink].clone())
+    } else {
+        .None
+    }
+    a.find_backlinks()
+    if place is .Some(b) {
+        for i in 0..a.backlinks.len() {
+            if a.backlinks[i].from == b.from && a.backlinks[i].line == b.line { a.backlink = i }
+        }
+    }
+}
+
+/// Takes over the open note's text from disk, unless that would lose unsaved text.
+priv fn App.note_changed(mut a: App) needs { std.sys.Fs } {
+    // The question about this is open already.
+    if a.modal is .DiskChanged { .. } { return }
+    let text: str = try { a.vault.read(a.open)? } catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => {
+            a.status = "The file is no longer UTF-8 text. Your text is still here."
+            return
+        }
+    }
+    a.gone = false
+    if a.editor.text() == text {
+        a.loaded = text
+    } else if text == a.loaded {
+        // This was Vein's own save, and the user typed on since.
+        return
+    } else if a.editor.text() != a.loaded {
+        a.status = "Changed on disk too"
+    } else {
+        let place = vein.editor.kept_place(a.editor.text(), text, a.editor.caret())
+        a.editor.replace_all(text)
+        a.editor.go_to(place)
+        a.offers.clear()
+        if a.screen is .Preview { a.preview.update(text) }
+        a.loaded = text
+        a.status = "Reloaded: changed outside Vein"
+    }
+}
+
+/// Keeps the text of the open note, whose file is not there any more.
+priv fn App.note_gone(mut a: App) {
+    if a.gone || a.modal is .DiskChanged { .. } { return }
+    a.gone = true
+    a.status = "Deleted outside Vein. Ctrl+S brings it back."
 }
 
 // --- Links -------------------------------------------------------------------------------------
@@ -722,6 +802,10 @@ pub fn App.index_links(mut a: App) needs { std.sys.Fs } {
 /// Updates the links of the open note, and what links to it.
 priv fn App.relink(mut a: App) {
     a.links.update(a.open, a.loaded)
+    a.find_backlinks()
+}
+
+priv fn App.find_backlinks(mut a: App) {
     a.backlinks = [b.clone() for b in a.links.backlinks(a.open, a.vault.notes) if b.from != a.open]
     a.backlink = 0
 }
@@ -945,6 +1029,7 @@ priv fn App.delete(mut a: App, path: str) needs { std.sys.Env, std.sys.Fs, std.s
     if a.open == path {
         a.open = ""
         a.loaded = ""
+        a.gone = false
         a.editor = vein.editor.Editor.new("")
         a.backlinks.clear()
         a.offers.clear()
@@ -1076,6 +1161,7 @@ priv fn App.create(mut a: App, input: str) -> tui.Action needs { std.sys.Fs } {
 /// Throws away the edits, so that `next` finds nothing unsaved.
 priv fn App.discard(mut a: App) {
     a.editor = vein.editor.Editor.new(a.loaded.clone())
+    a.gone = false
 }
 
 /// Reads the open note again, dropping the edits. They stay one undo away.
@@ -1092,6 +1178,7 @@ priv fn App.reload(mut a: App) needs { std.sys.Fs } {
     }
     a.editor.replace_all(text)
     a.loaded = text
+    a.gone = false
     a.status = "Reloaded. Ctrl+Z brings your version back."
 }
 
